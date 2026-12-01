@@ -481,7 +481,7 @@ fn prepare_kept<'a>(
             if let Some(reason) = fallback {
                 report(
                     name,
-                    format!("@keep uses an RGBA8 texture instead of RGBA32F ({reason})"),
+                    format!("@keep uses an RGBA8 texture instead of RGBA16F ({reason})"),
                 );
             }
             kept.insert(k)
@@ -2197,9 +2197,9 @@ mod kept_tests {
             return;
         };
         let ext = gl.supported_extensions();
-        if let Some(e) = crate::kept_frame::missing_float_extension(|e| ext.contains(e)) {
-            // RGBA8 は FLOAT で読めないので、このテストは RGBA32F で確かめる。
-            eprintln!("skipped: {e} is not available");
+        if !crate::kept_frame::half_float_renderable(|e| ext.contains(e)) {
+            // RGBA8 は FLOAT で読めないので、このテストは RGBA16F で確かめる。
+            eprintln!("skipped: RGBA16F is not renderable");
             return;
         }
         const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];

@@ -2,8 +2,9 @@
 //!
 //! - `@keep` を書いた壁紙は、出力ごとに 1 枚のテクスチャーに描き、描き終えたら画面へ写す。
 //!   `clear` を呼ばなかったフレームは、テクスチャーに残った前のフレームの絵の上に描く
-//! - 形式は RGBA32F。ブレンドして描くには `GL_EXT_color_buffer_float` と `GL_EXT_float_blend` が要る。
-//!   どちらかが無いか、作れなければ RGBA8 にする
+//! - 形式は RGBA16F。描き込むには `GL_EXT_color_buffer_float` か `GL_EXT_color_buffer_half_float` が要る
+//!   （16 ビットの浮動小数へのブレンドに `GL_EXT_float_blend` は要らない）。どちらも無いか、作れなければ RGBA8 にする
+//! - RGBA32F にしないのは、ブレンドが重いため（#99 で、半透明の矩形の多い壁紙の GPU 時間が約 3 倍になった）
 //! - 作ったときと、出力の大きさが変わったとき、壁紙を読み直したときは不透明の黒から始める
 
 use glow::HasContext;
@@ -11,31 +12,29 @@ use glow::HasContext;
 /// テクスチャーの形式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    Rgba32f,
+    Rgba16f,
     Rgba8,
 }
 
 impl Format {
     fn internal(self) -> u32 {
         match self {
-            Format::Rgba32f => glow::RGBA32F,
+            Format::Rgba16f => glow::RGBA16F,
             Format::Rgba8 => glow::RGBA8,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Format::Rgba32f => "RGBA32F",
+            Format::Rgba16f => "RGBA16F",
             Format::Rgba8 => "RGBA8",
         }
     }
 }
 
-/// RGBA32F にブレンドして描けるなら None、描けなければ足りない拡張機能の名前。
-pub fn missing_float_extension(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["GL_EXT_color_buffer_float", "GL_EXT_float_blend"]
-        .into_iter()
-        .find(|e| !has(e))
+/// RGBA16F に描き込めるか（`GL_EXT_color_buffer_float` か `GL_EXT_color_buffer_half_float` があるか）。
+pub fn half_float_renderable(has: impl Fn(&str) -> bool) -> bool {
+    has("GL_EXT_color_buffer_float") || has("GL_EXT_color_buffer_half_float")
 }
 
 pub struct KeptFrame {
@@ -45,16 +44,18 @@ pub struct KeptFrame {
 }
 
 impl KeptFrame {
-    /// `size` のテクスチャーを作り、不透明の黒で塗る。RGBA32F で作れなければ RGBA8 で作り、
+    /// `size` のテクスチャーを作り、不透明の黒で塗る。RGBA16F で作れなければ RGBA8 で作り、
     /// その理由を `fallback` に返す。RGBA8 でも作れなければエラー。
     pub fn new(gl: &glow::Context, size: (u32, u32)) -> Result<(Self, Option<String>), String> {
         let ext = gl.supported_extensions();
-        let reason = match missing_float_extension(|e| ext.contains(e)) {
-            Some(e) => format!("{e} is not available"),
-            None => match unsafe { Self::with_format(gl, size, Format::Rgba32f) } {
+        let reason = if !half_float_renderable(|e| ext.contains(e)) {
+            "neither GL_EXT_color_buffer_float nor GL_EXT_color_buffer_half_float is available"
+                .to_string()
+        } else {
+            match unsafe { Self::with_format(gl, size, Format::Rgba16f) } {
                 Ok(k) => return Ok((k, None)),
                 Err(e) => e,
-            },
+            }
         };
         let k = unsafe { Self::with_format(gl, size, Format::Rgba8) }?;
         Ok((k, Some(reason)))
@@ -167,10 +168,10 @@ mod tests {
             eprintln!("skipped: no surfaceless EGL display");
             return None;
         };
-        if format == Some(Format::Rgba32f) {
+        if format == Some(Format::Rgba16f) {
             let ext = gl.supported_extensions();
-            if let Some(e) = missing_float_extension(|e| ext.contains(e)) {
-                eprintln!("skipped: {e} is not available");
+            if !half_float_renderable(|e| ext.contains(e)) {
+                eprintln!("skipped: RGBA16F is not renderable");
                 return None;
             }
         }
@@ -225,7 +226,7 @@ end
 
     #[test]
     fn keep_draws_over_the_previous_frame() {
-        for format in [Format::Rgba32f, Format::Rgba8] {
+        for format in [Format::Rgba16f, Format::Rgba8] {
             let Some(img) = render(TWO_FRAMES, 2, Some(format)) else {
                 continue;
             };
@@ -256,11 +257,11 @@ function draw()
 end
 ";
 
-    /// RGBA32F なら黒まで薄くなる。RGBA8 では、1 回で減る量が 0.5/255 より小さくなると減らなくなり、
+    /// RGBA16F なら黒まで薄くなる。RGBA8 では、1 回で減る量が 0.5/255 より小さくなると減らなくなり、
     /// 暗い色が残る（a = 0.05 なら 10/255 前後）。
     #[test]
     fn fading_reaches_black_only_with_float() {
-        if let Some(img) = render(FADE, 300, Some(Format::Rgba32f)) {
+        if let Some(img) = render(FADE, 300, Some(Format::Rgba16f)) {
             assert_eq!(at(&img, 32, 32), [0, 0, 0, 255]);
         }
         if let Some(img) = render(FADE, 300, Some(Format::Rgba8)) {
@@ -280,15 +281,11 @@ end
     }
 
     #[test]
-    fn float_needs_both_extensions() {
-        assert_eq!(missing_float_extension(|_| true), None);
-        assert_eq!(
-            missing_float_extension(|e| e == "GL_EXT_float_blend"),
-            Some("GL_EXT_color_buffer_float")
-        );
-        assert_eq!(
-            missing_float_extension(|e| e == "GL_EXT_color_buffer_float"),
-            Some("GL_EXT_float_blend")
-        );
+    fn half_float_needs_either_extension() {
+        assert!(half_float_renderable(|e| e == "GL_EXT_color_buffer_float"));
+        assert!(half_float_renderable(
+            |e| e == "GL_EXT_color_buffer_half_float"
+        ));
+        assert!(!half_float_renderable(|e| e == "GL_EXT_float_blend"));
     }
 }
