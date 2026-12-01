@@ -16,6 +16,9 @@ use crate::render::{Batch, Blend, ImageVertex, Vertex};
 /// スクリプトの 1 回の呼び出しに許す時間。超えたらエラーにして止める。
 const LOAD_BUDGET: Duration = Duration::from_secs(2);
 pub const FRAME_BUDGET: Duration = Duration::from_millis(250);
+/// Lua のヒープの上限。暴走した壁紙がメモリーを使い切らないようにする（#120）。
+/// 頂点や画像など Rust 側で持つメモリーは数えない。
+const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 /// 時間切れを確認する間隔（命令数）。
 const HOOK_INTERVAL: u32 = 10_000;
 
@@ -503,6 +506,8 @@ impl Script {
         let libs =
             StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::BIT | StdLib::JIT | StdLib::FFI;
         let lua = unsafe { Lua::unsafe_new_with(libs, LuaOptions::default()) };
+        lua.set_memory_limit(MEMORY_LIMIT)
+            .map_err(|e| e.to_string())?;
         let _busy = BusyGuard::new();
         let script =
             Self::setup(lua, output, seed, screen_size, images).map_err(|e| e.to_string())?;
@@ -874,7 +879,7 @@ function update() t[#t + 1] = string.rep("x", 256 * 1024 * 1024, tostring(#t)) e
             .find_map(|_| s.frame(1.0 / 60.0).err())
             .expect("no error up to 1.5 GiB");
         assert!(err.contains("not enough memory"), "{err}");
-        assert!(s.used_memory() <= 1024 * 1024 * 1024, "{}", s.used_memory());
+        assert!(s.used_memory() <= MEMORY_LIMIT, "{}", s.used_memory());
     }
 
     #[test]
