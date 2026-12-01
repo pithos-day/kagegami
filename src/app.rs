@@ -29,6 +29,10 @@ use wayland_client::{
     globals::GlobalList,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -95,9 +99,38 @@ fn ensure_renderer<'a>(renderer: &'a mut Option<Renderer>, egl: &EglContext) -> 
     renderer.as_mut().unwrap()
 }
 
+/// 出力の倍率の分母（`wp_fractional_scale_v1` の `preferred_scale` は 120 分の 1 単位）。
+const SCALE_DENOMINATOR: u32 = 120;
+
+/// 論理サイズに出力の倍率（120 分の 1 単位）を掛けた、出力のピクセル数。
+/// fractional-scale-v1 の toplevel の決まりと同じく、0.5 は 0 から遠い方へ丸める（#88）。
+fn output_px(logical: u32, scale120: u32) -> u32 {
+    let px = (logical as u64 * scale120 as u64 + (SCALE_DENOMINATOR / 2) as u64)
+        / SCALE_DENOMINATOR as u64;
+    (px as u32).max(1)
+}
+
 /// 出力のピクセル数に `--scale` の倍率を掛けた、描画するバッファーのピクセル数。
 fn buffer_px(output_px: u32, render_scale: f64) -> u32 {
     ((output_px as f64 * render_scale).round() as u32).max(1)
+}
+
+/// 論理サイズと出力の倍率（120 分の 1 単位）と `--scale` から、出力のピクセルサイズと
+/// 描画するバッファーのピクセルサイズを決める。
+fn surface_sizes(
+    logical: (u32, u32),
+    scale120: u32,
+    render_scale: f64,
+) -> ((u32, u32), (u32, u32)) {
+    let output = (
+        output_px(logical.0, scale120),
+        output_px(logical.1, scale120),
+    );
+    let buffer = (
+        buffer_px(output.0, render_scale),
+        buffer_px(output.1, render_scale),
+    );
+    (output, buffer)
 }
 
 pub struct Wallpaper {
@@ -106,11 +139,16 @@ pub struct Wallpaper {
     layer: LayerSurface,
     /// 出力の整数の倍率（`wl_output` の scale）。`--scale` の倍率とは別。
     output_scale: i32,
-    /// `--scale` が 1 でないときだけ使う。バッファーを論理サイズへ拡大・縮小して表示する。
+    /// `--scale` が 1 でないときか、`wp_fractional_scale_v1` を使うときに使う。
+    /// バッファーを論理サイズへ拡大・縮小して表示する。
     viewport: Option<WpViewport>,
+    /// コンポジターが `wp_fractional_scale_v1` に対応しているときだけある。
+    fractional_scale: Option<WpFractionalScaleV1>,
+    /// `preferred_scale` で届いた出力の倍率（120 分の 1 単位）。届くまでは整数の倍率で描く（#88）。
+    preferred_scale: Option<u32>,
     /// layer surface の論理サイズ。
     logical_size: (u32, u32),
-    /// 出力のピクセルサイズ（論理サイズ × `output_scale`）。スクリプトの座標系はこのサイズ。
+    /// 出力のピクセルサイズ（論理サイズ × 出力の倍率）。スクリプトの座標系はこのサイズ。
     output_size: (u32, u32),
     /// 描画するバッファーのピクセルサイズ（出力のピクセルサイズ × `--scale`）。
     buffer_size: (u32, u32),
@@ -449,6 +487,13 @@ impl Wallpaper {
     fn surface(&self) -> &wl_surface::WlSurface {
         self.layer.wl_surface()
     }
+
+    /// 出力の倍率（120 分の 1 単位）。`preferred_scale` が届いていればそれを、
+    /// 届いていなければ `wl_output` の整数の倍率を使う。
+    fn scale120(&self) -> u32 {
+        self.preferred_scale
+            .unwrap_or(self.output_scale as u32 * SCALE_DENOMINATOR)
+    }
 }
 
 pub struct App {
@@ -471,6 +516,8 @@ pub struct App {
     compositor: CompositorState,
     layer_shell: LayerShell,
     viewporter: Option<WpViewporter>,
+    /// コンポジターが対応していて、`wp_viewporter` もあるときだけ使う（#88）。
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     egl: EglContext,
     renderer: Option<Renderer>,
     /// タイマーの拡張機能がないことを一度警告したか。
@@ -594,6 +641,9 @@ impl App {
             CompositorState::bind(globals, qh).map_err(|e| format!("wl_compositor: {e}"))?;
         let layer_shell =
             LayerShell::bind(globals, qh).map_err(|e| format!("wlr-layer-shell: {e}"))?;
+        // 小数の倍率で描くには、wp_fractional_scale_v1 と wp_viewporter の両方が要る（#88）。
+        let fractional_scale_manager: Option<WpFractionalScaleManagerV1> =
+            globals.bind(qh, 1..=1, ()).ok();
         // 縮小・拡大した描画を出力いっぱいに表示するには wp_viewporter が要る。
         let viewporter = if args.render_scale != 1.0 {
             Some(
@@ -601,8 +651,18 @@ impl App {
                     .bind(qh, 1..=1, ())
                     .map_err(|e| format!("--scale requires wp_viewporter: {e}"))?,
             )
+        } else if fractional_scale_manager.is_some() {
+            globals.bind(qh, 1..=1, ()).ok()
         } else {
             None
+        };
+        // wp_viewporter がなければ小数の倍率では描けないので、今までどおり整数の倍率で描く。
+        let fractional_scale_manager = match fractional_scale_manager {
+            Some(m) if viewporter.is_none() => {
+                m.destroy();
+                None
+            }
+            m => m,
         };
         let egl = EglContext::new(conn.backend().display_ptr().cast())?;
         Ok(Self {
@@ -619,6 +679,7 @@ impl App {
             compositor,
             layer_shell,
             viewporter,
+            fractional_scale_manager,
             egl,
             renderer: None,
             timer_warned: false,
@@ -674,7 +735,11 @@ impl App {
             .viewporter
             .as_ref()
             .map(|v| v.get_viewport(layer.wl_surface(), qh, ()));
-        // viewport を使うときは、表示するサイズを set_destination で決める。
+        let fractional_scale = self
+            .fractional_scale_manager
+            .as_ref()
+            .map(|m| m.get_fractional_scale(layer.wl_surface(), qh, ()));
+        // viewport を使うときは、表示するサイズを set_destination で決める。バッファーの倍率は 1 のまま。
         if viewport.is_none() {
             layer.wl_surface().set_buffer_scale(output_scale);
         }
@@ -686,6 +751,8 @@ impl App {
             layer,
             output_scale,
             viewport,
+            fractional_scale,
+            preferred_scale: None,
             logical_size: (0, 0),
             output_size: (0, 0),
             buffer_size: (0, 0),
@@ -1254,8 +1321,9 @@ impl OutputHandler for App {
                 if w.viewport.is_none() {
                     w.layer.wl_surface().set_buffer_scale(output_scale);
                     w.layer.commit();
-                } else if w.logical_size != (0, 0) {
+                } else if w.logical_size != (0, 0) && w.preferred_scale.is_none() {
                     // viewport を使うときは論理サイズが変わらないので configure が来ない。
+                    // preferred_scale が届いていれば、そちらの倍率で描くので決め直さない。
                     self.apply_size(i);
                 }
             }
@@ -1306,6 +1374,9 @@ impl App {
     /// コンテキストを共有しているので、ほかの出力が残っていても消えない。ここで消す（#57）。
     fn remove_wallpaper(&mut self, i: usize) {
         let mut w = self.wallpapers.remove(i);
+        if let Some(fs) = w.fractional_scale.take() {
+            fs.destroy();
+        }
         let Some(s) = w.egl_surface.take() else {
             return;
         };
@@ -1332,16 +1403,12 @@ impl App {
     fn apply_size(&mut self, i: usize) {
         let w = &mut self.wallpapers[i];
         let (lw, lh) = w.logical_size;
-        let (ow, oh) = (lw * w.output_scale as u32, lh * w.output_scale as u32);
-        w.output_size = (ow, oh);
-        w.buffer_size = match &w.viewport {
-            Some(vp) => {
-                vp.set_destination(lw as i32, lh as i32);
-                let render_scale = self.args.render_scale;
-                (buffer_px(ow, render_scale), buffer_px(oh, render_scale))
-            }
-            None => (ow, oh),
-        };
+        // viewport を使わないときは --scale が 1 なので、バッファーは出力のピクセルサイズと同じ。
+        (w.output_size, w.buffer_size) =
+            surface_sizes(w.logical_size, w.scale120(), self.args.render_scale);
+        if let Some(vp) = &w.viewport {
+            vp.set_destination(lw as i32, lh as i32);
+        }
         let (bw, bh) = (w.buffer_size.0 as i32, w.buffer_size.1 as i32);
         match &w.egl_surface {
             Some(s) => s.resize(bw, bh),
@@ -1382,6 +1449,39 @@ delegate_registry!(App);
 // wp_viewporter と wp_viewport にはイベントがない。
 delegate_noop!(App: WpViewporter);
 delegate_noop!(App: WpViewport);
+// wp_fractional_scale_manager_v1 にはイベントがない。
+delegate_noop!(App: WpFractionalScaleManagerV1);
+
+impl wayland_client::Dispatch<WpFractionalScaleV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        let Some(i) = app
+            .wallpapers
+            .iter()
+            .position(|w| w.fractional_scale.as_ref() == Some(proxy))
+        else {
+            return;
+        };
+        let w = &mut app.wallpapers[i];
+        if scale == 0 || w.preferred_scale == Some(scale) {
+            return;
+        }
+        w.preferred_scale = Some(scale);
+        // 論理サイズが変わらないので configure が来ない。届いた時点でサイズを決め直す。
+        if w.logical_size != (0, 0) {
+            app.apply_size(i);
+        }
+    }
+}
 
 impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -1441,8 +1541,9 @@ impl PointerHandler for App {
                 continue;
             };
             // Wayland の座標は論理ピクセルなので、出力のピクセルに直す。
-            let x = (event.position.0 * w.output_scale as f64) as f32;
-            let y = (event.position.1 * w.output_scale as f64) as f32;
+            let scale = w.scale120() as f64 / SCALE_DENOMINATOR as f64;
+            let x = (event.position.0 * scale) as f32;
+            let y = (event.position.1 * scale) as f32;
             w.drag.apply(&event.kind, x, y);
             let click = pointer::apply_to_lua_mouse(&mut w.mouse, &w.drag, &event.kind, x, y);
             if let (Some(ev), Some(Content::Lua(script))) = (click, &w.content) {
@@ -1574,7 +1675,7 @@ impl KeyboardHandler for App {
 
 #[cfg(test)]
 mod tests {
-    use super::buffer_px;
+    use super::{buffer_px, output_px, surface_sizes};
 
     #[test]
     fn scales_buffer_size() {
@@ -1585,6 +1686,41 @@ mod tests {
         // 割り切れないときは四捨五入する。
         assert_eq!(buffer_px(1366, 0.25), 342);
         assert_eq!(buffer_px(1, 0.25), 1);
+    }
+
+    #[test]
+    fn output_px_uses_fractional_scale() {
+        // 整数の倍率（preferred_scale が届く前・対応していないコンポジター）は今までどおり。
+        assert_eq!(output_px(1920, 120), 1920);
+        assert_eq!(output_px(1280, 240), 2560);
+        // 1.5 倍: 1920x1080 の出力の論理サイズは 1280x720。
+        assert_eq!(output_px(1280, 180), 1920);
+        assert_eq!(output_px(720, 180), 1080);
+        // 1.25 倍で割り切れないとき、0.5 は 0 から遠い方へ丸める（1366 × 1.25 = 1707.5）。
+        assert_eq!(output_px(1366, 150), 1708);
+        // 0.5 未満は切り捨て、0.5 より大きいときは切り上げ（1001 × 1.75 = 1751.75、1001 × 1.3 = 1301.3）。
+        assert_eq!(output_px(1001, 210), 1752);
+        assert_eq!(output_px(1001, 156), 1301);
+        // 1 ピクセルより小さくしない。
+        assert_eq!(output_px(1, 1), 1);
+    }
+
+    #[test]
+    fn surface_sizes_combine_output_and_render_scale() {
+        assert_eq!(
+            surface_sizes((1280, 720), 180, 1.0),
+            ((1920, 1080), (1920, 1080))
+        );
+        // --scale は出力のピクセルサイズに掛ける。
+        assert_eq!(
+            surface_sizes((1280, 720), 180, 0.5),
+            ((1920, 1080), (960, 540))
+        );
+        // 整数の倍率 2 は今までと同じ大きさ。
+        assert_eq!(
+            surface_sizes((1280, 720), 240, 1.0),
+            ((2560, 1440), (2560, 1440))
+        );
     }
 }
 
