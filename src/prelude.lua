@@ -5,7 +5,8 @@
 --   壁紙スクリプトからは debug / getfenv が無いので届かない。
 -- * このチャンクは空の環境で動かすので、グローバルを参照しない（壁紙側で書き換えられても影響しない）。
 -- * 頂点を書く前に必ず残り容量を確かめる。満杯なら Rust 側へ渡してから書く。
--- * 返す関数は何も返さない（cdata を壁紙側に渡さない）。imagesize だけは数を 2 つ返す。
+-- * 返す関数は何も返さない（cdata を壁紙側に渡さない）。imagesize・transformPoint・
+--   inverseTransformPoint だけは数を 2 つ返す。
 -- * 画像は図形と別のバッファーに書く。書き込み済みの画像は、書き込み済みの図形より必ず前に描くもの
 --   （画像を書く前に、書き込み済みの図形を渡す）。なので渡すときは、いつも画像を先に渡す。
 
@@ -47,7 +48,7 @@ local MIN_EDGE = 1e-4
 local PI = 3.14159265358979
 
 -- 図形の種類（render.rs の KIND_*）。
-local CAPSULE, BOX, ELLIPSE, ARC, POLYGON, RADIAL = 0, 1, 2, 3, 4, 16
+local CAPSULE, BOX, ELLIPSE, ARC, POLYGON, RADIAL, TRANSFORMED = 0, 1, 2, 3, 4, 16, 32
 
 -- polygon の頂点の数の上限。
 local MAX_VERTICES = 1024
@@ -57,9 +58,11 @@ local ni = 0 -- 書き込み済みの画像の頂点数
 local cur = -1 -- 書き込み済みの画像の番号
 local cr, cg, cb, ca = 255, 255, 255, 255
 -- グラデーション: gmode は 0（なし）・1（線形）・2（放射状）。終わりの色は cr2〜ca2。
--- 線形は t = (x - gx0) * gdx + (y - gy0) * gdy、放射状は ((x - gx0) * gdx, (y - gy0) * gdx) の長さが t。
+-- 座標は画面のピクセル（gradient・radial を呼んだときの変換を掛けたもの）。(dx, dy) = (x - gx0, y - gy0) で、
+-- 線形は t = dx * gdx + dy * gdy、放射状は (dx * gxx + dy * gxy, dx * gyx + dy * gyy) の長さが t。
 local gmode = 0
 local gx0, gy0, gdx, gdy = 0, 0, 0, 0
+local gxx, gxy, gyx, gyy = 0, 0, 0, 0
 local cr2, cg2, cb2, ca2 = 255, 255, 255, 255
 
 -- 図形の頂点には、色を 4 バイトまとめて 1 回で書く（render.rs の Vertex の color・color2）。
@@ -72,6 +75,30 @@ end
 local cpk = pack(255, 255, 255, 255) -- color の色
 local cpk2 = cpk -- グラデーションの終わりの色
 local WHITE = cpk
+
+-- 座標変換: 点 (x, y) を (ta * x + tc * y + te, tb * x + td * y + tf) に移す（LÖVE と同じ合成の順）。
+local ta, tb, tc, td, te, tf = 1, 0, 0, 1, 0, 0
+local tid = true -- 単位行列か（なら頂点を変換しない）
+local tk = 0 -- 図形の種類に足す値。拡大縮小・回転を含む変換なら TRANSFORMED
+local tpad = AA_PAD -- AA のために図形の外側へ広げる量（ローカル座標の単位で、画面で AA_PAD 以上になる）
+local tsing = false -- 行列式が 0 か、値が有限でない変換か（なら何も描かない）
+local trot = false -- rotate を呼んだか（なら angle を渡さない rect・image にも AA を付ける）
+
+-- 変換の行列から、上の値を求め直す。
+local function transform_changed()
+  tid = ta == 1 and tb == 0 and tc == 0 and td == 1 and te == 0 and tf == 0
+  local lin = not (ta == 1 and tb == 0 and tc == 0 and td == 1)
+  tk = lin and TRANSFORMED or 0
+  local det = ta * td - tb * tc
+  local t = ta * ta + tb * tb + tc * tc + td * td
+  -- 最大の特異値の 2 乗。最小の特異値は |det| / 最大の特異値（打ち消しで精度が落ちない形）。
+  local q = t * t - 4 * det * det
+  local smax2 = (t + sqrt(q > 0 and q or 0)) * 0.5
+  local smin = (det < 0 and -det or det) / sqrt(smax2)
+  local sum = ta + tb + tc + td + te + tf
+  tsing = not (smin > 1e-9 and sum - sum == 0)
+  tpad = lin and not tsing and AA_PAD / smin or AA_PAD
+end
 
 local function flush_images()
   if ni > 0 then
@@ -118,8 +145,9 @@ local function too_many(name, max, ...)
   end
 end
 
--- 図形の頂点を 1 つ書く。k は図形の種類、e は図形ごとの値（render.rs の Vertex の param[0]）。
-local function put(px, py, lx, ly, sx, sy, k, e)
+-- 図形の頂点を 1 つ書く。(px, py) は画面の座標。k は図形の種類、e は図形ごとの値
+-- （render.rs の Vertex の param[0]）。
+local function putraw(px, py, lx, ly, sx, sy, k, e)
   local v = buf[n]
   v.px, v.py, v.lx, v.ly, v.sx, v.sy, v.e = px, py, lx, ly, sx, sy, e
   v.c = cpk
@@ -129,16 +157,26 @@ local function put(px, py, lx, ly, sx, sy, k, e)
     if gmode == 1 then
       v.k, v.gx, v.gy = k, (px - gx0) * gdx + (py - gy0) * gdy, 0
     else
-      v.k, v.gx, v.gy = k + RADIAL, (px - gx0) * gdx, (py - gy0) * gdx
+      local dx, dy = px - gx0, py - gy0
+      v.k, v.gx, v.gy = k + RADIAL, dx * gxx + dy * gxy, dx * gyx + dy * gyy
     end
     v.c2 = cpk2
   end
   n = n + 1
 end
 
+-- put は、(px, py) に今の変換を掛けてから書く。ローカル座標は変えない（図形が変換どおりの形になる）。
+local function put(px, py, lx, ly, sx, sy, k, e)
+  if not tid then
+    px, py, k = ta * px + tc * py + te, tb * px + td * py + tf, k + tk
+  end
+  return putraw(px, py, lx, ly, sx, sy, k, e)
+end
+
 local function circle_at(x, y, r)
+  if tsing then return end
   if not (r > 0) then r = 0 end
-  local e = r + AA_PAD
+  local e = r + tpad
   reserve()
   put(x - e, y - e, -e, -e, 0, r, CAPSULE, 0)
   put(x + e, y - e, e, -e, 0, r, CAPSULE, 0)
@@ -171,6 +209,7 @@ end
 
 -- 始点 (x1, y1) が color の色、終点 (x2, y2) が引数の色の線形のグラデーション。次の color まで効く。
 -- 始点と終点が同じ（や NaN）なら、終わりの色で塗る。
+-- 座標には呼んだときの変換を掛ける（後から変換を変えても動かない）。行列式が 0 の変換の下でも終わりの色で塗る。
 function api.gradient(x1, y1, x2, y2, r, g, b, a, ...)
   if select("#", ...) > 0 then too_many("gradient", 8, ...) end
   num(x1, "gradient"); num(y1, "gradient"); num(x2, "gradient"); num(y2, "gradient")
@@ -179,30 +218,37 @@ function api.gradient(x1, y1, x2, y2, r, g, b, a, ...)
   end_color("gradient", r, g, b, a)
   local dx, dy = x2 - x1, y2 - y1
   local len2 = dx * dx + dy * dy
-  if not (len2 > 1e-12 and len2 < 1e300 and x1 == x1 and y1 == y1) then
+  if tsing or not (len2 > 1e-12 and len2 < 1e300 and x1 == x1 and y1 == y1) then
     gmode = 0
     cr, cg, cb, ca, cpk = cr2, cg2, cb2, ca2, cpk2
     return
   end
   gmode = 1
-  gx0, gy0, gdx, gdy = x1, y1, dx / len2, dy / len2
+  -- 画面の点 p での t は、変換の線形部分を L として dot(L^-1 (p - M p1), d) / |d|^2
+  -- = dot(p - M p1, L^-T d) / |d|^2。
+  local k = 1 / ((ta * td - tb * tc) * len2)
+  gx0, gy0 = ta * x1 + tc * y1 + te, tb * x1 + td * y1 + tf
+  gdx, gdy = (td * dx - tb * dy) * k, (ta * dy - tc * dx) * k
 end
 
 -- 中心 (x, y) が color の色、半径 radius の円周が引数の色の放射状のグラデーション。次の color まで効く。
--- 半径が 0 以下（や NaN）なら、終わりの色で塗る。
+-- 半径が 0 以下（や NaN）なら、終わりの色で塗る。座標の扱いは gradient と同じ。
 function api.radial(x, y, radius, r, g, b, a, ...)
   if select("#", ...) > 0 then too_many("radial", 7, ...) end
   num(x, "radial"); num(y, "radial"); num(radius, "radial")
   num(r, "radial"); num(g, "radial"); num(b, "radial")
   if a ~= nil then num(a, "radial") end
   end_color("radial", r, g, b, a)
-  if not (radius > 1e-6 and radius < 1e300 and x == x and y == y) then
+  if tsing or not (radius > 1e-6 and radius < 1e300 and x == x and y == y) then
     gmode = 0
     cr, cg, cb, ca, cpk = cr2, cg2, cb2, ca2, cpk2
     return
   end
   gmode = 2
-  gx0, gy0, gdx = x, y, 1 / radius
+  -- 画面の点 p での (gx, gy) は L^-1 (p - M c) / radius（長さが t）。
+  local k = 1 / ((ta * td - tb * tc) * radius)
+  gx0, gy0 = ta * x + tc * y + te, tb * x + td * y + tf
+  gxx, gxy, gyx, gyy = td * k, -tc * k, -tb * k, ta * k
 end
 
 function api.circle(x, y, r, ...)
@@ -220,9 +266,10 @@ function api.line(x1, y1, x2, y2, w, ...)
   if not (len >= 1e-4) then
     return circle_at(x1, y1, hw)
   end
+  if tsing then return end
   local ux, uy = dx / len, dy / len
   local nx, ny = -uy, ux
-  local e = hw + AA_PAD
+  local e = hw + tpad
   reserve()
   put(x1 - ux * e - nx * e, y1 - uy * e - ny * e, -e, -e, len, hw, CAPSULE, 0)
   put(x2 + ux * e - nx * e, y2 + uy * e - ny * e, len + e, -e, len, hw, CAPSULE, 0)
@@ -232,8 +279,9 @@ end
 
 -- 中心 (cx, cy)、半分の大きさ (hx, hy) の箱を angle 回した四角形（AA の分だけ広げる）。
 local function rotated_box(cx, cy, hx, hy, angle, k)
+  if tsing then return end
   local c, s = cos(angle), sin(angle)
-  local ex, ey = hx + AA_PAD, hy + AA_PAD
+  local ex, ey = hx + tpad, hy + tpad
   reserve()
   -- ローカル座標 (lx, ly) を (cx + lx*c - ly*s, cy + lx*s + ly*c) に置く。
   put(cx - ex * c + ey * s, cy - ex * s - ey * c, -ex, -ey, hx, hy, k, 0)
@@ -244,6 +292,7 @@ end
 
 -- angle を渡したときは、値が 0 でも回転した矩形として描く（縁にアンチエイリアスが付く）。
 -- 0 をまたいで回したときに、0 の瞬間だけ縁の見た目が変わらないようにするため。
+-- 同じ理由で、rotate を呼んだ変換の下では、angle を渡さなくても回転した矩形として描く（#85）。
 local function rotated_rect(x, y, w, h, angle)
   local hx = (w < 0 and -w or w) * 0.5
   local hy = (h < 0 and -h or h) * 0.5
@@ -258,6 +307,10 @@ function api.rect(x, y, w, h, angle, ...)
   if angle ~= nil then
     return rotated_rect(x, y, w, h, num(angle, "rect"))
   end
+  if trot then
+    return rotated_rect(x, y, w, h, 0)
+  end
+  if tsing then return end
   reserve()
   put(x, y, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
   put(x + w, y, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
@@ -294,9 +347,10 @@ function api.arc(x, y, r, start, sweep, width, ...)
   if half > PI then half = PI end
   local sm, cm = sin(mid), cos(mid)
   local sx = half >= PI * 0.5 and 1 or sin(half)
-  local x1 = r * sx + hw + AA_PAD
-  local y0 = r * cos(half) - hw - AA_PAD
-  local y1 = r + hw + AA_PAD
+  if tsing then return end
+  local x1 = r * sx + hw + tpad
+  local y0 = r * cos(half) - hw - tpad
+  local y1 = r + hw + tpad
   reserve()
   -- ローカルの +y が弧の真ん中の向き (cos mid, sin mid)、+x が (-sin mid, cos mid)。
   put(x + x1 * sm + y0 * cm, y - x1 * cm + y0 * sm, -x1, y0, r, hw, ARC, half)
@@ -312,7 +366,7 @@ local vx, vy = scratch(), scratch() -- 頂点
 local enx, eny, ec = scratch(), scratch(), scratch()
 local qx, qy = scratch(), scratch() -- 外側へ広げた頂点
 
--- vx, vy の m 個の頂点の凸多角形を描く。外周を AA_PAD だけ広げ、頂点 0 から扇形に分割した三角形を、
+-- vx, vy の m 個の頂点（画面の座標）の凸多角形を描く。外周を AA_PAD だけ広げ、頂点 0 から扇形に分割した三角形を、
 -- 1 つずつ四角形（4 つ目の頂点を 3 つ目と重ねる）として描く。render.rs の Batch::polygon と同じ計算。
 local function fill_polygon(m)
   -- 隣と近すぎる頂点を除く（最後と最初も）。
@@ -373,7 +427,7 @@ local function fill_polygon(m)
     for v = 0, 3 do
       local k = v == 0 and 0 or (v == 1 and i or j)
       local x, y = qx[k], qy[k]
-      put(x, y,
+      putraw(x, y,
         la * x + lb * y - lc, fa * x + fb * y - fc,
         pa * x + pb * y - pc, ia * x + ib * y - ic,
         POLYGON, ja * x + jb * y - jc)
@@ -418,18 +472,25 @@ local function fill_triangle(x1, y1, x2, y2, x3, y3)
   reserve()
   -- 距離は (辺 2, 辺 0, 辺 0, 辺 1, 辺 2)。fill_polygon の i = 1 のときと同じ並び。
   local d0, d1, d2 = ax * q0x + ay * q0y - ac, bx * q0x + by * q0y - bc, cx * q0x + cy * q0y - cc
-  put(q0x, q0y, d2, d0, d0, d1, POLYGON, d2)
+  putraw(q0x, q0y, d2, d0, d0, d1, POLYGON, d2)
   d0, d1, d2 = ax * q1x + ay * q1y - ac, bx * q1x + by * q1y - bc, cx * q1x + cy * q1y - cc
-  put(q1x, q1y, d2, d0, d0, d1, POLYGON, d2)
+  putraw(q1x, q1y, d2, d0, d0, d1, POLYGON, d2)
   d0, d1, d2 = ax * q2x + ay * q2y - ac, bx * q2x + by * q2y - bc, cx * q2x + cy * q2y - cc
-  put(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
-  put(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
+  putraw(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
+  putraw(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
 end
 
 function api.triangle(x1, y1, x2, y2, x3, y3, ...)
   if select("#", ...) > 0 then too_many("triangle", 6, ...) end
   num(x1, "triangle"); num(y1, "triangle"); num(x2, "triangle")
   num(y2, "triangle"); num(x3, "triangle"); num(y3, "triangle")
+  if not tid then
+    -- 頂点を変換してから、画面の座標で描く（辺までの距離を画面のピクセルで求めるため）。
+    x1, y1, x2, y2, x3, y3 =
+      ta * x1 + tc * y1 + te, tb * x1 + td * y1 + tf,
+      ta * x2 + tc * y2 + te, tb * x2 + td * y2 + tf,
+      ta * x3 + tc * y3 + te, tb * x3 + td * y3 + tf
+  end
   fill_triangle(x1, y1, x2, y2, x3, y3)
 end
 
@@ -476,6 +537,12 @@ function api.polygon(...)
   for i = 0, m - 1 do
     vx[i], vy[i] = num(a[2 * i + 1], "polygon"), num(a[2 * i + 2], "polygon")
   end
+  if not tid then
+    for i = 0, m - 1 do
+      local x, y = vx[i], vy[i]
+      vx[i], vy[i] = ta * x + tc * y + te, tb * x + td * y + tf
+    end
+  end
   fill_polygon(m)
 end
 
@@ -489,7 +556,13 @@ local function image_index(name, fname)
   error(fname .. ": unknown image \"" .. name .. "\" (declare it with -- @image)", 3)
 end
 
+-- (px, py) に今の変換を掛けてから書く。拡大縮小・回転を含む変換の下の回転した画像は、hy を負にする
+-- （render.rs の ImageVertex の half）。
 local function put_image(px, py, u, v, lx, ly, hx, hy)
+  if not tid then
+    px, py = ta * px + tc * py + te, tb * px + td * py + tf
+    if tk ~= 0 and hx > 0 then hy = -hy end
+  end
   local p = ibuf[ni]
   p.px, p.py, p.u, p.v, p.lx, p.ly, p.hx, p.hy = px, py, u, v, lx, ly, hx, hy
   p.r, p.g, p.b, p.a = cr, cg, cb, ca
@@ -509,7 +582,10 @@ end
 
 -- 画像 i の (u0, v0)〜(u1, v1) の部分を、(x, y, w, h) の矩形に描く。w・h が負なら裏返す。
 -- angle を渡したときは、矩形の中心のまわりに回し、縁にアンチエイリアスを付ける（rect と同じ）。
+-- rotate を呼んだ変換の下では、angle を渡さなくても 0 を渡したのと同じに描く（rect と同じ）。
 local function draw_image(i, x, y, w, h, u0, v0, u1, v1, angle)
+  if tsing then return end
+  if angle == nil and trot then angle = 0 end
   if angle == nil then
     reserve_image(i)
     put_image(x, y, u0, v0, 0, 0, 0, 0)
@@ -523,7 +599,7 @@ local function draw_image(i, x, y, w, h, u0, v0, u1, v1, angle)
   if not (hx >= MIN_HALF_SIZE and hy >= MIN_HALF_SIZE) then return end
   local cx, cy = x + w * 0.5, y + h * 0.5
   local c, s = cos(angle), sin(angle)
-  local ex, ey = hx + AA_PAD, hy + AA_PAD
+  local ex, ey = hx + tpad, hy + tpad
   -- ローカル座標 lx でのテクスチャー座標は uc + lx * du（w が負なら du も負で、裏返る）。
   local uc, vc = (u0 + u1) * 0.5, (v0 + v1) * 0.5
   local du, dv = (u1 - u0) / w, (v1 - v0) / h
@@ -582,6 +658,101 @@ function api.blend(mode, ...)
   rust_blend(mode)
 end
 
+-- 座標変換（LÖVE の love.graphics と同じ形）。どれも、それまでの変換の内側に掛ける
+-- （後から呼んだものが、先に点に掛かる）。
+
+-- 有限の数でなければエラーにする。直接 api.* から呼ぶ（エラーの位置を呼び出し元にするため）。
+local function finite(v, name)
+  if type(v) ~= "number" then
+    error(name .. ": number expected, got " .. type(v), 3)
+  end
+  if not (v - v == 0) then
+    error(name .. ": finite number expected, got " .. (v == v and "infinity" or "nan"), 3)
+  end
+  return v
+end
+
+function api.translate(dx, dy, ...)
+  if select("#", ...) > 0 then too_many("translate", 2, ...) end
+  finite(dx, "translate"); finite(dy, "translate")
+  te, tf = te + ta * dx + tc * dy, tf + tb * dx + td * dy
+  transform_changed()
+end
+
+-- angle はラジアンで、画面上で時計回り（rect の angle と同じ向き）。
+function api.rotate(angle, ...)
+  if select("#", ...) > 0 then too_many("rotate", 1, ...) end
+  finite(angle, "rotate")
+  local c, s = cos(angle), sin(angle)
+  ta, tb, tc, td = ta * c + tc * s, tb * c + td * s, tc * c - ta * s, td * c - tb * s
+  trot = true
+  transform_changed()
+end
+
+-- sy を省くと sx と同じ。
+function api.scale(sx, sy, ...)
+  if select("#", ...) > 0 then too_many("scale", 2, ...) end
+  finite(sx, "scale")
+  if sy == nil then sy = sx else finite(sy, "scale") end
+  ta, tb, tc, td = ta * sx, tb * sx, tc * sy, td * sy
+  transform_changed()
+end
+
+-- 変換を単位行列に戻す（push の深さは変えない）。
+function api.origin(...)
+  if select("#", ...) > 0 then too_many("origin", 0, ...) end
+  ta, tb, tc, td, te, tf = 1, 0, 0, 1, 0, 0
+  trot = false
+  transform_changed()
+end
+
+-- push で保存する変換の、深さの上限（LÖVE と同じ）。1 つにつき 7 つの値を保存する。
+local MAX_STACK = 128
+local stack = ffi.new("double[?]", MAX_STACK * 7)
+local depth = 0
+
+function api.push(...)
+  if select("#", ...) > 0 then too_many("push", 0, ...) end
+  if depth >= MAX_STACK then
+    error("push: too many pushes without pop (max " .. MAX_STACK .. ")", 2)
+  end
+  local b = depth * 7
+  stack[b], stack[b + 1], stack[b + 2], stack[b + 3] = ta, tb, tc, td
+  stack[b + 4], stack[b + 5], stack[b + 6] = te, tf, trot and 1 or 0
+  depth = depth + 1
+end
+
+function api.pop(...)
+  if select("#", ...) > 0 then too_many("pop", 0, ...) end
+  if depth == 0 then
+    error("pop: no matching push", 2)
+  end
+  depth = depth - 1
+  local b = depth * 7
+  ta, tb, tc, td = stack[b], stack[b + 1], stack[b + 2], stack[b + 3]
+  te, tf, trot = stack[b + 4], stack[b + 5], stack[b + 6] ~= 0
+  transform_changed()
+end
+
+-- 点 (x, y) に今の変換を掛けた、画面の座標を返す。
+function api.transformPoint(x, y, ...)
+  if select("#", ...) > 0 then too_many("transformPoint", 2, ...) end
+  num(x, "transformPoint"); num(y, "transformPoint")
+  return ta * x + tc * y + te, tb * x + td * y + tf
+end
+
+-- 画面の座標 (x, y)（マウスの位置など）を、今の変換の座標に戻す。変換の行列式が 0 ならエラー。
+function api.inverseTransformPoint(x, y, ...)
+  if select("#", ...) > 0 then too_many("inverseTransformPoint", 2, ...) end
+  num(x, "inverseTransformPoint"); num(y, "inverseTransformPoint")
+  if tsing then
+    error("inverseTransformPoint: the transform is not invertible", 2)
+  end
+  local k = 1 / (ta * td - tb * tc)
+  local dx, dy = x - te, y - tf
+  return (td * dx - tc * dy) * k, (ta * dy - tb * dx) * k
+end
+
 -- 以下は Rust 側だけが呼ぶ。
 local host = {}
 
@@ -589,6 +760,10 @@ function host.begin()
   n, ni = 0, 0
   cr, cg, cb, ca, cpk = 255, 255, 255, 255, WHITE
   gmode = 0
+  ta, tb, tc, td, te, tf = 1, 0, 0, 1, 0, 0
+  trot = false
+  depth = 0
+  transform_changed()
 end
 
 host.finish = flush

@@ -442,6 +442,14 @@ fn install_prelude(
         "imagesize",
         "clear",
         "blend",
+        "translate",
+        "rotate",
+        "scale",
+        "origin",
+        "push",
+        "pop",
+        "transformPoint",
+        "inverseTransformPoint",
     ] {
         g.set(name, api.get::<Function>(name)?)?;
     }
@@ -1721,3 +1729,5 @@ mod bench;
 mod frame_bench;
 #[cfg(test)]
 mod shapes_test;
+#[cfg(test)]
+mod transform_test;
