@@ -3,6 +3,7 @@
 //! 出力ごとに独立した Lua state を 1 つ持つ。スクリプトに渡すのは画面・マウス・キーボードの情報とローカル時刻だけで、
 //! ファイルや OS には触れられないようにしている。
 
+use std::cell::UnsafeCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,15 @@ pub enum Kind {
     Shapes,
     /// i 番目の画像（`DrawList::images`）。
     Image(u32),
+}
+
+/// prelude が図形の頂点を書く場所（`buf`）と、そこに書いた頂点の数（`n`）。prelude.lua の
+/// `kagegami_shapes` と同じ形。Script が Box で持ち、場所は動かない。prelude は ffi で `n` を読み書きし、
+/// `buf[n]` に書く。`buf` は `DrawList::restart_shapes` だけが書き換える（#118）。
+#[repr(C)]
+struct ShapeCursor {
+    buf: *mut Vertex,
+    n: i32,
 }
 
 /// 同じものを同じブレンドで続けて描く区間。`start` と `quads` は、それぞれの頂点の列での四角形の番号と数。
@@ -62,14 +72,20 @@ impl DrawList {
         self.segments.clear();
     }
 
-    /// prelude が次に図形の頂点を書く場所（`batch.vertices` の終わり）。後ろに PRELUDE_CAP 個分の
-    /// 空きを確保してから返す。`batch.vertices` の確保し直しで場所が変わるので、prelude は
-    /// `take`・`clear`・フレームの始めのたびに、ここが返す場所に書き換える。
-    fn shape_ptr(&mut self) -> *mut Vertex {
+    /// prelude が次に図形の頂点を書く場所を、`batch.vertices` の終わりにする。後ろに PRELUDE_CAP 個分の
+    /// 空きを確保してから、`cursor` の `buf` をそこに、`n` を 0 にする。`batch.vertices` の確保し直しで
+    /// 場所が変わるので、`take`・`clear`・フレームの始めのたびに呼ぶ。`buf` と `n` は、ここで Rust が
+    /// まとめて書き換え、Lua の命令を挟まない（途中でエラーが起きても、古い場所が残らない。#118）。
+    fn restart_shapes(&mut self, cursor: *mut ShapeCursor) {
         let v = &mut self.batch.vertices;
         v.reserve(PRELUDE_CAP);
         // 安全性: len は capacity 以下なので、終わりを指すポインターは確保した範囲の中（か終わり）。
-        unsafe { v.as_mut_ptr().add(v.len()) }
+        // cursor は Script が持つ Box の中で動かず、prelude が書くのは Lua が動いている間だけ
+        // （ここは Rust の関数の中なので、prelude は書いていない）。
+        unsafe {
+            (*cursor).buf = v.as_mut_ptr().add(v.len());
+            (*cursor).n = 0;
+        }
     }
 
     /// 図形と画像を合わせた四角形の数。
@@ -228,7 +244,7 @@ pub fn spawn_watchdog(limit: Duration) {
 }
 
 pub struct Script {
-    // lua を先に drop する（prelude が _image_buf を指しているため、宣言順を変えないこと）。
+    // lua を先に drop する（prelude が _image_buf と shapes を指しているため、宣言順を変えないこと）。
     lua: Lua,
     screen: Table,
     mouse: Table,
@@ -237,8 +253,10 @@ pub struct Script {
     jit_enabled: bool,
     begin: Function,
     finish: Function,
-    /// prelude が ffi で直接書き込む頂点バッファー（図形と画像）。確保した後は動かさない。
+    /// prelude が ffi で直接書き込む画像の頂点バッファー。確保した後は動かさない。
     _image_buf: Box<[ImageVertex]>,
+    /// prelude が図形の頂点を書く場所と数。確保した後は動かさない。
+    shapes: Box<UnsafeCell<ShapeCursor>>,
     images: Rc<Images>,
 }
 
@@ -298,10 +316,19 @@ fn check_take(lua: &Lua, dl: &DrawList, n: i64) -> mlua::Result<()> {
     Ok(())
 }
 
-fn host_fns(lua: &Lua, image_buf: *mut ImageVertex, images: usize) -> mlua::Result<HostFns> {
-    // prelude は `batch.vertices` の終わりの空き（`DrawList::shape_ptr`）に直接書く。`take(n)` は、
-    // 書いた n 個を `batch.vertices` に入れ、次に書く場所を返す。
-    let take = lua.create_function(move |lua, n: i64| {
+fn host_fns(
+    lua: &Lua,
+    shapes: *mut ShapeCursor,
+    image_buf: *mut ImageVertex,
+    images: usize,
+) -> mlua::Result<HostFns> {
+    // prelude は `batch.vertices` の終わりの空き（`shapes` の `buf`）に直接書く。`take()` は、
+    // 書いた n 個（`shapes` の `n`）を `batch.vertices` に入れ、`buf` と `n` を次に書く場所に書き換える。
+    let shapes = shapes as usize;
+    let take = lua.create_function(move |lua, ()| {
+        let cursor = shapes as *mut ShapeCursor;
+        // 安全性: cursor は Script が持つ Box の中で動かない（restart_shapes と同じ）。
+        let n = unsafe { (*cursor).n } as i64;
         let mut dl = lua.app_data_mut::<DrawList>().unwrap();
         check_take(lua, &dl, n)?;
         let start = dl.batch.quads();
@@ -309,12 +336,12 @@ fn host_fns(lua: &Lua, image_buf: *mut ImageVertex, images: usize) -> mlua::Resu
         if v.len() + n as usize > v.capacity() {
             return Err(mlua::Error::runtime("internal: vertex buffer overrun"));
         }
-        // 安全性: shape_ptr が空きを PRELUDE_CAP 個分確保してから場所を渡し、prelude は n 個
+        // 安全性: restart_shapes が空きを PRELUDE_CAP 個分確保してから場所を渡し、prelude は n 個
         // （PRELUDE_CAP 以下、check_take で確かめた）をそこに書いた。Vertex はどのバイト列でもよい。
         unsafe { v.set_len(v.len() + n as usize) };
-        let ptr = dl.shape_ptr();
         dl.push(Kind::Shapes, start, n as usize / 4);
-        Ok(mlua::LightUserData(ptr.cast()))
+        dl.restart_shapes(cursor);
+        Ok(())
     })?;
     let image_base = image_buf as usize;
     let take_images = lua.create_function(move |lua, (n, i): (i64, i64)| {
@@ -333,11 +360,12 @@ fn host_fns(lua: &Lua, image_buf: *mut ImageVertex, images: usize) -> mlua::Resu
         dl.push(Kind::Image(i as u32), start, n as usize / 4);
         Ok(())
     })?;
-    let clear = lua.create_function(|lua, (r, g, b): (f32, f32, f32)| {
+    let clear = lua.create_function(move |lua, (r, g, b): (f32, f32, f32)| {
         let mut dl = lua.app_data_mut::<DrawList>().unwrap();
         dl.discard();
         dl.clear = Some([r, g, b]);
-        Ok(mlua::LightUserData(dl.shape_ptr().cast()))
+        dl.restart_shapes(shapes as *mut ShapeCursor);
+        Ok(())
     })?;
     let blend = lua.create_function(|lua, mode: mlua::Value| {
         let blend = match mode.as_string().map(|s| s.as_bytes().to_vec()).as_deref() {
@@ -358,8 +386,8 @@ fn host_fns(lua: &Lua, image_buf: *mut ImageVertex, images: usize) -> mlua::Resu
 
 /// 描画関数（color, line など）を prelude.lua で作り、グローバルに置く。
 ///
-/// prelude は ffi で `buf`（図形）と `image_buf`（画像）に直接頂点を書き、満杯になったときや
-/// フレームの終わりに `take(n)`・`take_images(n, 画像の番号)` で DrawList へ移す。
+/// prelude は ffi で `shapes` の `buf`（図形）と `image_buf`（画像）に直接頂点を書き、満杯になったときや
+/// フレームの終わりに `take()`・`take_images(n, 画像の番号)` で DrawList へ移す。
 /// ffi は prelude の upvalue にしか残らない。
 /// Lua の `date()`: 呼んだ時点のローカル時刻を、`os.date("*t")` と同じ形の表で返す（#82）。
 /// 書式の文字列は受け付けない。
@@ -392,11 +420,11 @@ fn date_table(lua: &Lua, t: &crate::clock::LocalTime) -> mlua::Result<Table> {
 
 fn install_prelude(
     lua: &Lua,
-    buf: *mut Vertex,
+    shapes: *mut ShapeCursor,
     image_buf: *mut ImageVertex,
     images: &Images,
 ) -> mlua::Result<(Function, Function)> {
-    let host = host_fns(lua, image_buf, images.len())?;
+    let host = host_fns(lua, shapes, image_buf, images.len())?;
     // 名前 → 番号（0 始まり）と、番号（1 始まり）→ 幅・高さ。名前の表と番号の表は分けておく。
     let index = lua.create_table()?;
     let widths = lua.create_table()?;
@@ -415,7 +443,7 @@ fn install_prelude(
         .set_environment(lua.create_table()?)
         .call((
             ffi,
-            mlua::LightUserData(buf.cast()),
+            mlua::LightUserData(shapes.cast()),
             mlua::LightUserData(image_buf.cast()),
             PRELUDE_CAP,
             host.take,
@@ -529,6 +557,10 @@ impl Script {
     ) -> mlua::Result<Self> {
         let image_buf = vec![ImageVertex::default(); PRELUDE_CAP].into_boxed_slice();
         let image_buf_ptr = image_buf.as_ptr() as *mut ImageVertex;
+        let shapes = Box::new(UnsafeCell::new(ShapeCursor {
+            buf: std::ptr::null_mut(),
+            n: 0,
+        }));
         let g = lua.globals();
         let jit: Table = g.get("jit")?;
         let jit_enabled: bool = jit.get::<Function>("status")?.call(())?;
@@ -559,9 +591,11 @@ impl Script {
 
         lua.set_app_data(DrawList::default());
         lua.app_data_mut::<DrawList>().unwrap().reset();
-        let buf_ptr = lua.app_data_mut::<DrawList>().unwrap().shape_ptr();
+        lua.app_data_mut::<DrawList>()
+            .unwrap()
+            .restart_shapes(shapes.get());
 
-        let (begin, finish) = install_prelude(&lua, buf_ptr, image_buf_ptr, &images)?;
+        let (begin, finish) = install_prelude(&lua, shapes.get(), image_buf_ptr, &images)?;
         g.set(
             "noise",
             crate::lua_noise::lua_function(&lua, g.get("ffi")?)?,
@@ -631,6 +665,7 @@ impl Script {
             begin,
             finish,
             _image_buf: image_buf,
+            shapes,
             images,
         };
         s.set_mouse(&MouseState::default())
@@ -721,14 +756,12 @@ impl Script {
         let _busy = BusyGuard::new();
         self.lua
             .set_app_data(Deadline(Instant::now() + FRAME_BUDGET));
-        let ptr = {
+        {
             let mut dl = self.lua.app_data_mut::<DrawList>().unwrap();
             dl.reset();
-            dl.shape_ptr()
-        };
-        self.begin
-            .call::<()>(mlua::LightUserData(ptr.cast()))
-            .map_err(|e| e.to_string())?;
+            dl.restart_shapes(self.shapes.get());
+        }
+        self.begin.call::<()>(()).map_err(|e| e.to_string())?;
         self.call("update", dt).map_err(|e| e.to_string())?;
         self.call("draw", ()).map_err(|e| e.to_string())?;
         self.finish.call::<()>(()).map_err(|e| e.to_string())?;
@@ -1409,6 +1442,140 @@ mod tests {
         .unwrap();
         assert!(s.frame(0.0).is_err());
         assert_eq!(s.frame(0.0).unwrap().batch.quads(), 1);
+    }
+
+    /// `inject` の結果。
+    struct Injected {
+        /// 呼んだ間に、図形の列の長さが変わったか（`take` か `clear` が動いたか）。
+        moved: bool,
+        quads: usize,
+        /// 区間の四角形の数の合計。
+        segment_quads: usize,
+        cleared: bool,
+        /// 列の終わりの 10 個が、後から描いた目印の円か。
+        markers_last: bool,
+    }
+
+    /// 円を n 個描いてから `pcall(call)` を呼び、その中の k 番目の命令でエラーを投げる（`call` を呼ぶ
+    /// 直前から数える）。スクリプトがそのエラーを捕まえて、目印の円を 10 個描いたときの結果を返す。
+    /// エラーを捕まえなかったときや、フレームがエラーになったときは None（#118）。
+    fn inject(n: usize, call: &str, k: u32) -> Option<Injected> {
+        use std::cell::Cell;
+        let s = run(&format!(
+            r#"
+            function draw()
+                for i = 1, {n} do circle(1, 1, 1) end
+                arm()
+                local ok, e = pcall({call})
+                disarm()
+                caught = not ok and tostring(e):find("injected") ~= nil
+                for i = 1, 10 do circle(777, 888, 5) end
+            end
+        "#
+        ))
+        .unwrap();
+        let lua = s.lua();
+        let len_at_arm = Rc::new(Cell::new(0));
+        let moved = Rc::new(Cell::new(false));
+        let (l, m) = (len_at_arm.clone(), moved.clone());
+        let arm = lua
+            .create_function(move |lua, ()| {
+                l.set(lua.app_data_ref::<DrawList>().unwrap().batch.vertices.len());
+                let count = Rc::new(Cell::new(0));
+                lua.set_hook(HookTriggers::new().every_nth_instruction(1), move |_, _| {
+                    count.set(count.get() + 1);
+                    if count.get() == k {
+                        return Err(mlua::Error::runtime("injected"));
+                    }
+                    Ok(VmState::Continue)
+                })
+            })
+            .unwrap();
+        let disarm = lua
+            .create_function(move |lua, ()| {
+                lua.remove_hook();
+                let len = lua.app_data_ref::<DrawList>().unwrap().batch.vertices.len();
+                m.set(len != len_at_arm.get());
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("arm", arm).unwrap();
+        lua.globals().set("disarm", disarm).unwrap();
+        let dl = s.frame(0.0).ok()?;
+        if !lua.globals().get::<bool>("caught").unwrap() {
+            return None;
+        }
+        let v = &dl.batch.vertices;
+        // 目印の円の最初の頂点は (777 - 6, 888 - 6)。
+        let markers_last =
+            v.len() >= 40 && (0..10).all(|i| v[v.len() - 40 + i * 4].pos == [771.0, 882.0]);
+        Some(Injected {
+            moved: moved.get(),
+            quads: dl.batch.quads(),
+            segment_quads: dl.segments.iter().map(|s| s.quads).sum(),
+            cleared: dl.clear.is_some(),
+            markers_last,
+        })
+    }
+
+    /// `inject` を k = 1〜60 で試し、捕まえた結果をすべて `check` で確かめる。`take`（か `clear`）の
+    /// 前で捕まえた場合と、後で捕まえた場合の両方があることも確かめる（テストが空振りしないように）。
+    fn check_injected(n: usize, call: &str, check: impl Fn(&Injected) -> bool) {
+        let (mut before, mut after) = (false, false);
+        for k in 1..=60 {
+            let Some(r) = inject(n, call, k) else {
+                continue;
+            };
+            assert!(
+                check(&r) && r.segment_quads == r.quads && r.markers_last,
+                "n = {n}, {call}, k = {k}: quads {}, segments {}, cleared {}, markers last {}",
+                r.quads,
+                r.segment_quads,
+                r.cleared,
+                r.markers_last
+            );
+            if r.moved {
+                after = true;
+            } else {
+                before = true;
+            }
+        }
+        assert!(before && after, "n = {n}, {call}: {before} {after}");
+    }
+
+    /// `blend` の中（`flush` の途中を含む）のどの命令でエラーが起きても、スクリプトがそれを `pcall` で
+    /// 捕まえて描き続けたとき、図形がなくなったり重なったりせず、後から描いた図形が列の終わりに入る（#118）。
+    #[test]
+    fn errors_caught_mid_flush_keep_the_shape_buffer_consistent() {
+        // 確保し直しが起きる数（1500）と起きない数を混ぜる。
+        for n in [1500, 2000, 3500, 5000, 7000] {
+            check_injected(n, "blend, 'add'", |r| r.quads == n + 10);
+        }
+    }
+
+    /// `clear` の途中でエラーが起きて捕まえても、図形は捨てたか捨てていないかのどちらかになる（#118）。
+    #[test]
+    fn errors_caught_mid_clear_keep_the_shape_buffer_consistent() {
+        for n in [1500, 2000, 5000] {
+            check_injected(n, "clear, 0, 0, 0", |r| {
+                if r.cleared {
+                    r.quads == 10
+                } else {
+                    r.quads == n + 10
+                }
+            });
+        }
+    }
+
+    /// 満杯のバッファーに描くとき（`reserve` から `flush` するとき）にエラーが起きて捕まえても、
+    /// 図形がなくなったり重なったりしない（#118）。円 1024 個で PRELUDE_CAP 頂点が埋まる。
+    #[test]
+    fn errors_caught_mid_reserve_keep_the_shape_buffer_consistent() {
+        for n in [1024, 2048] {
+            check_injected(n, "circle, 1, 1, 1", |r| {
+                r.quads == n + 10 || r.quads == n + 11
+            });
+        }
     }
 
     #[test]
