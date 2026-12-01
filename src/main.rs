@@ -15,8 +15,11 @@ mod gpu_usage;
 mod image;
 mod keyboard;
 mod lua_images;
+mod lua_noise;
 mod multipass;
 mod noise;
+#[cfg(test)]
+mod noise_bench;
 mod perf;
 mod pointer;
 mod render;
