@@ -374,9 +374,9 @@ fn items(src: &str, syntax: Syntax) -> Result<Vec<Item>, String> {
             if t.is_empty() {
                 continue;
             }
-            if let Some(end) = block_comment_start(t, syntax) {
+            if let Some((end, open_len)) = block_comment_start(t, syntax) {
                 // 同じ行で閉じていれば、その後ろを確かめる。
-                let body = &t[block_open_len(t, syntax)..];
+                let body = &t[open_len..];
                 match body.find(end.as_str()) {
                     Some(pos) => {
                         if !body[pos + end.len()..].trim().is_empty() {
@@ -432,25 +432,18 @@ fn spec_label(name: &str, syntax: Syntax) -> String {
     }
 }
 
-/// ブロックコメントの始まりなら、その終わりの印を返す。
-fn block_comment_start(t: &str, syntax: Syntax) -> Option<String> {
+/// ブロックコメントの始まりなら、その終わりの印と、開きの印のバイト数を返す。
+fn block_comment_start(t: &str, syntax: Syntax) -> Option<(String, usize)> {
     match syntax {
-        Syntax::Glsl => t.starts_with("/*").then(|| "*/".to_string()),
+        Syntax::Glsl => t.starts_with("/*").then(|| ("*/".to_string(), 2)),
         Syntax::Lua => {
             // --[[ ... ]] と --[==[ ... ]==]
             let rest = t.strip_prefix("--[")?;
             let eq = rest.chars().take_while(|&c| c == '=').count();
             rest[eq..]
                 .starts_with('[')
-                .then(|| format!("]{}]", "=".repeat(eq)))
+                .then(|| (format!("]{}]", "=".repeat(eq)), 4 + eq))
         }
-    }
-}
-
-fn block_open_len(t: &str, syntax: Syntax) -> usize {
-    match syntax {
-        Syntax::Glsl => 2,
-        Syntax::Lua => 4 + t[3..].chars().take_while(|&c| c == '=').count(),
     }
 }
 
