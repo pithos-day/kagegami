@@ -1,9 +1,13 @@
 //! GLES3 のコンテキストでの 2D 描画（シェーダーは GLSL ES 1.00）。
 //!
-//! 図形は SDF として、1 図形 = 1 四角形で描く。ほとんどは「カプセル（線分を太らせた形）」で、
-//! 円は長さ 0 のカプセル、線は丸い端のカプセル、矩形は判定を常に内側にした四角形。
-//! 回転した矩形（`rect` に angle を渡したとき）だけは箱の SDF で、縁にアンチエイリアスを付ける。
+//! 図形は SDF として、1 図形 = 1 四角形で描く。図形の種類は頂点の `param[1]`（`KIND_*`）で分ける。
+//! - カプセル（線分を太らせた形）: 円は長さ 0 のカプセル、線は丸い端のカプセル、矩形は判定を常に内側にした四角形
+//! - 回転した矩形（`rect` に angle を渡したとき）: 箱の SDF で、縁にアンチエイリアスを付ける
+//! - 楕円・円弧: それぞれの距離（楕円は近似）
+//! - 三角形・凸多角形: 4 つ目の頂点を 3 つ目と重ねて三角形 1 つとして描く。外周の辺までの距離を頂点で補間する
+//!
 //! 頂点はまとめて 1 回の draw call で送る。
+//! グラデーション（線形・放射状）は、2 つ目の色と、位置から求めた値 t を頂点に持たせて描く。
 //!
 //! 画像（`image`・`subimage`）は別の頂点の形と別のシェーダーで描く（図形の頂点を大きくしないため）。
 //! 画像のテクスチャーは色にアルファを掛けてあるので、ブレンドの係数も図形とは違う。
@@ -17,18 +21,40 @@ use crate::script::Kind;
 /// 1 回の draw call に詰める四角形の上限（u16 インデックスに収まる数）。
 pub const MAX_QUADS: usize = 8192;
 
+/// 図形の種類（頂点の `param[1]`）。prelude.lua とシェーダーと揃える。
+#[cfg(test)]
+pub const KIND_CAPSULE: f32 = 0.0;
+#[cfg(test)]
+pub const KIND_BOX: f32 = 1.0;
+#[cfg(test)]
+pub const KIND_ELLIPSE: f32 = 2.0;
+#[cfg(test)]
+pub const KIND_ARC: f32 = 3.0;
+#[cfg(test)]
+pub const KIND_POLYGON: f32 = 4.0;
+/// 放射状のグラデーションのとき、図形の種類に足す値。
+#[cfg(test)]
+pub const KIND_RADIAL: f32 = 16.0;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vertex {
     /// 画面上の位置（ピクセル、左上原点）。
     pub pos: [f32; 2],
     /// 図形のローカル座標（ピクセル）。カプセルは x が線分方向、y が法線方向で、線分の始点が原点。
-    /// 回転した矩形は、矩形の中心が原点で、回す前の矩形の x・y 方向。
+    /// 回転した矩形・楕円は、中心が原点で、回す前の x・y 方向。円弧は、中心が原点で、弧の真ん中が +y。
+    /// 多角形は、外周の辺までの距離（外側が正）のうち 2 つ。
     pub local: [f32; 2],
-    /// カプセルは (線分の長さ, 半径)。回転した矩形は (-半分の幅, 半分の高さ)。
-    /// x が負なら回転した矩形（カプセルの長さは負にならない）。
+    /// カプセルは (線分の長さ, 半径)。回転した矩形は (半分の幅, 半分の高さ)。楕円は (x の半径, y の半径)。
+    /// 円弧は (半径, 太さの半分)。多角形は、外周の辺までの距離のうち 2 つ。
     pub shape: [f32; 2],
+    /// [図形ごとの値, 図形の種類, グラデーションの座標 x, y]。図形ごとの値は、円弧は角度の幅の半分、
+    /// 多角形は外周の辺までの距離の 5 つ目。グラデーションの座標は、線形なら x が t（y は 0）、
+    /// 放射状なら中心からの位置を半径で割ったもの（長さが t）。グラデーションが無ければ 0。
+    pub param: [f32; 4],
     pub color: [u8; 4],
+    /// グラデーションの終わりの色。グラデーションが無ければ `color` と同じ。
+    pub color2: [u8; 4],
 }
 
 /// 画像の頂点。
@@ -66,10 +92,16 @@ const FILL_RADIUS: f32 = 8192.0;
 /// アンチエイリアスのために図形の外側へ広げる量（ピクセル）。prelude.lua と揃える。
 #[cfg(test)]
 const AA_PAD: f32 = 1.0;
-/// 回転した矩形の半分の幅・高さがこれより小さければ描かない。prelude.lua と揃える。
-/// shape.x を負にして回転した矩形の目印にしているので、0 に近い値（mediump で 0 に潰れる値）を避ける。
+/// 回転した矩形・楕円の半分の大きさがこれより小さければ描かない。prelude.lua と揃える。
 #[cfg(test)]
 const MIN_HALF_SIZE: f32 = 1e-4;
+/// 多角形の頂点を外側へずらす量の上限（AA_PAD の何倍か）。鋭い角で四角形が伸びすぎないようにする。
+/// prelude.lua と揃える。
+#[cfg(test)]
+const MAX_MITER: f32 = 4.0;
+/// 多角形で、これより近い隣の頂点は同じ頂点として扱う。prelude.lua と揃える。
+#[cfg(test)]
+const MIN_EDGE: f32 = 1e-4;
 
 impl Batch {
     pub fn quads(&self) -> usize {
@@ -78,16 +110,26 @@ impl Batch {
 }
 
 /// 図形の頂点の参照実装。本番では prelude.lua が同じ計算をする（テストで両者を比べる）。
+/// グラデーションは扱わない（color2 は color と同じ）。
 #[cfg(test)]
 impl Batch {
-    fn quad(&mut self, corners: [[f32; 2]; 4], locals: [[f32; 2]; 4], shape: [f32; 2]) {
+    fn quad(
+        &mut self,
+        corners: [[f32; 2]; 4],
+        locals: [[f32; 2]; 4],
+        shape: [f32; 2],
+        kind: f32,
+        extra: f32,
+    ) {
         let color = self.color;
         for i in 0..4 {
             self.vertices.push(Vertex {
                 pos: corners[i],
                 local: locals[i],
                 shape,
+                param: [extra, kind, 0.0, 0.0],
                 color,
+                color2: color,
             });
         }
     }
@@ -103,6 +145,8 @@ impl Batch {
             ],
             [[-e, -e], [e, -e], [-e, e], [e, e]],
             [0.0, r.max(0.0)],
+            KIND_CAPSULE,
+            0.0,
         );
     }
 
@@ -126,6 +170,8 @@ impl Batch {
             ],
             [[-e, -e], [len + e, -e], [-e, e], [len + e, e]],
             [len, hw],
+            KIND_CAPSULE,
+            0.0,
         );
     }
 
@@ -134,6 +180,22 @@ impl Batch {
             [[x, y], [x + w, y], [x, y + h], [x + w, y + h]],
             [[0.0; 2]; 4],
             [0.0, FILL_RADIUS],
+            KIND_CAPSULE,
+            0.0,
+        );
+    }
+
+    /// 中心 (cx, cy)、半分の大きさ (hx, hy) の箱を angle 回した四角形（AA の分だけ広げる）。
+    fn rotated_box(&mut self, cx: f32, cy: f32, hx: f32, hy: f32, angle: f32, kind: f32) {
+        let (s, c) = angle.sin_cos();
+        let (ex, ey) = (hx + AA_PAD, hy + AA_PAD);
+        let at = |lx: f32, ly: f32| [cx + lx * c - ly * s, cy + lx * s + ly * c];
+        self.quad(
+            [at(-ex, -ey), at(ex, -ey), at(-ex, ey), at(ex, ey)],
+            [[-ex, -ey], [ex, -ey], [-ex, ey], [ex, ey]],
+            [hx, hy],
+            kind,
+            0.0,
         );
     }
 
@@ -143,15 +205,109 @@ impl Batch {
         if !(hx >= MIN_HALF_SIZE && hy >= MIN_HALF_SIZE) {
             return;
         }
-        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
-        let (s, c) = angle.sin_cos();
-        let (ex, ey) = (hx + AA_PAD, hy + AA_PAD);
-        let at = |lx: f32, ly: f32| [cx + lx * c - ly * s, cy + lx * s + ly * c];
+        self.rotated_box(x + w * 0.5, y + h * 0.5, hx, hy, angle, KIND_BOX);
+    }
+
+    /// 中心 (x, y)、半径 (rx, ry) の楕円を、中心のまわりに angle ラジアン回す。
+    pub fn ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, angle: f32) {
+        if !(rx >= MIN_HALF_SIZE && ry >= MIN_HALF_SIZE) {
+            return;
+        }
+        self.rotated_box(x, y, rx, ry, angle, KIND_ELLIPSE);
+    }
+
+    /// 中心 (x, y)、半径 r の円の、角度 start から sweep だけの弧を、太さ width で描く。端は丸い。
+    pub fn arc(&mut self, x: f32, y: f32, r: f32, start: f32, sweep: f32, width: f32) {
+        let r = if r >= 0.0 { r } else { 0.0 };
+        let hw = (width * 0.5).max(0.0);
+        let half = (sweep.abs() * 0.5).min(std::f32::consts::PI);
+        let mid = start + sweep * 0.5;
+        if !(half >= 0.0) || mid.is_nan() {
+            return;
+        }
+        let (sm, cm) = mid.sin_cos();
+        // ローカルの +y が弧の真ん中の向き (cos mid, sin mid)、+x が (-sin mid, cos mid)。
+        let at = |lx: f32, ly: f32| [x - lx * sm + ly * cm, y + lx * cm + ly * sm];
+        let sx = if half >= std::f32::consts::FRAC_PI_2 {
+            1.0
+        } else {
+            half.sin()
+        };
+        let x1 = r * sx + hw + AA_PAD;
+        let y0 = r * half.cos() - hw - AA_PAD;
+        let y1 = r + hw + AA_PAD;
         self.quad(
-            [at(-ex, -ey), at(ex, -ey), at(-ex, ey), at(ex, ey)],
-            [[-ex, -ey], [ex, -ey], [-ex, ey], [ex, ey]],
-            [-hx, hy],
+            [at(-x1, y0), at(x1, y0), at(-x1, y1), at(x1, y1)],
+            [[-x1, y0], [x1, y0], [-x1, y1], [x1, y1]],
+            [r, hw],
+            KIND_ARC,
+            half,
         );
+    }
+
+    /// 凸多角形。外周を AA_PAD だけ広げ、頂点 0 から扇形に分割した三角形を、1 つずつ四角形として描く。
+    pub fn polygon(&mut self, points: &[[f32; 2]]) {
+        let mut p: Vec<[f32; 2]> = Vec::new();
+        for &q in points {
+            if p.last().is_none_or(|l| {
+                (q[0] - l[0]).powi(2) + (q[1] - l[1]).powi(2) >= MIN_EDGE * MIN_EDGE
+            }) {
+                p.push(q);
+            }
+        }
+        while p.len() > 1 {
+            let (f, l) = (p[0], p[p.len() - 1]);
+            if (f[0] - l[0]).powi(2) + (f[1] - l[1]).powi(2) >= MIN_EDGE * MIN_EDGE {
+                break;
+            }
+            p.pop();
+        }
+        let n = p.len();
+        if n < 3 {
+            return;
+        }
+        let mut area2 = 0.0;
+        for i in 0..n {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        if !(area2.abs() > 1e-6) {
+            return;
+        }
+        let sign = area2.signum();
+        // 辺 k（頂点 k → k + 1）の外向きの単位法線 (nx, ny) と、距離 nx * x + ny * y - c。
+        let mut edges = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = (dx * dx + dy * dy).sqrt();
+            let (nx, ny) = (dy / len * sign, -dx / len * sign);
+            edges.push([nx, ny, nx * a[0] + ny * a[1]]);
+        }
+        let expanded: Vec<[f32; 2]> = (0..n)
+            .map(|k| {
+                let (a, b) = (edges[(k + n - 1) % n], edges[k]);
+                let m = (1.0 + a[0] * b[0] + a[1] * b[1]).max(2.0 / (MAX_MITER * MAX_MITER));
+                let s = AA_PAD / m;
+                [p[k][0] + (a[0] + b[0]) * s, p[k][1] + (a[1] + b[1]) * s]
+            })
+            .collect();
+        let dist = |e: usize, q: [f32; 2]| edges[e][0] * q[0] + edges[e][1] * q[1] - edges[e][2];
+        for i in 1..n - 1 {
+            let tri = [expanded[0], expanded[i], expanded[i + 1], expanded[i + 1]];
+            let es = [n - 1, 0, i - 1, i, i + 1];
+            let color = self.color;
+            for q in tri {
+                self.vertices.push(Vertex {
+                    pos: q,
+                    local: [dist(es[0], q), dist(es[1], q)],
+                    shape: [dist(es[2], q), dist(es[3], q)],
+                    param: [dist(es[4], q), KIND_POLYGON, 0.0, 0.0],
+                    color,
+                    color2: color,
+                });
+            }
+        }
     }
 }
 
@@ -165,15 +321,23 @@ const VERT: &str = r#"
 attribute vec2 a_pos;
 attribute vec2 a_local;
 attribute vec2 a_shape;
+attribute vec4 a_param;
 attribute vec4 a_color;
+attribute vec4 a_color2;
 uniform vec2 u_res;
-varying vec2 v_local;
-varying vec2 v_shape;
+varying vec4 v_geom;
+varying vec4 v_param;
+varying vec2 v_arc;
 varying vec4 v_color;
+varying vec4 v_color2;
 void main() {
-    v_local = a_local;
-    v_shape = a_shape;
-    v_color = a_color;
+    v_geom = vec4(a_local, a_shape);
+    v_param = a_param;
+    // 円弧の角度の幅の半分の (sin, cos)。頂点ごとに 1 回だけ求める。
+    v_arc = vec2(sin(a_param.x), cos(a_param.x));
+    // グラデーションは、色にアルファを掛けた形で混ぜる（透明へ向かうときに暗い縁ができないように）。
+    v_color = vec4(a_color.rgb * a_color.a, a_color.a);
+    v_color2 = vec4(a_color2.rgb * a_color2.a, a_color2.a);
     vec2 ndc = a_pos / u_res * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }
@@ -185,21 +349,45 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-varying vec2 v_local;
-varying vec2 v_shape;
+varying vec4 v_geom;
+varying vec4 v_param;
+varying vec2 v_arc;
 varying vec4 v_color;
+varying vec4 v_color2;
 void main() {
+    vec2 p = v_geom.xy;
+    vec2 s = v_geom.zw;
+    float kind = floor(v_param.y + 0.5);
+    float radial = step(15.5, kind);
+    kind -= 16.0 * radial;
     float d;
-    if (v_shape.x < 0.0) {
-        // 回転した矩形: 中心が原点、半分の大きさは (-v_shape.x, v_shape.y) の箱の SDF。
-        vec2 q = abs(v_local) - vec2(-v_shape.x, v_shape.y);
+    if (kind < 0.5) {
+        // カプセル: 長さ s.x の線分を半径 s.y で太らせた形。
+        float dx = p.x - clamp(p.x, 0.0, s.x);
+        d = length(vec2(dx, p.y)) - s.y;
+    } else if (kind < 1.5) {
+        // 回転した矩形: 半分の大きさ s の箱の SDF。
+        vec2 q = abs(p) - s;
         d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    } else if (kind < 2.5) {
+        // 楕円: f = |p / s| - 1 を勾配の長さで割った近似の距離。m で割って値を 1 程度に保つ。
+        vec2 q = p / s;
+        float k0 = length(q);
+        float m = min(s.x, s.y);
+        float k1 = length(q * (m / s));
+        d = k1 > 0.0 ? (k0 - 1.0) * k0 * m / k1 : -m;
+    } else if (kind < 3.5) {
+        // 円弧: 半径 s.x、太さの半分 s.y、+y を真ん中に角度の幅の半分の (sin, cos) が v_arc。端は丸い。
+        vec2 q = vec2(abs(p.x), p.y);
+        d = (v_arc.y * q.x > v_arc.x * q.y ? length(q - v_arc * s.x) : abs(length(q) - s.x)) - s.y;
     } else {
-        float dx = v_local.x - clamp(v_local.x, 0.0, v_shape.x);
-        d = length(vec2(dx, v_local.y)) - v_shape.y;
+        // 凸多角形: 外周の辺までの距離（外側が正）の最大。
+        d = max(max(max(p.x, p.y), max(s.x, s.y)), v_param.x);
     }
     float a = clamp(0.5 - d, 0.0, 1.0);
-    gl_FragColor = vec4(v_color.rgb, v_color.a * a);
+    float t = clamp(radial > 0.5 ? length(v_param.zw) : v_param.z, 0.0, 1.0);
+    vec4 c = mix(v_color, v_color2, t);
+    gl_FragColor = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a * a);
 }
 "#;
 
@@ -281,7 +469,9 @@ const SHAPE_ATTRIBS: &[Attrib] = &[
     ("a_pos", 2, glow::FLOAT, false, 0),
     ("a_local", 2, glow::FLOAT, false, 8),
     ("a_shape", 2, glow::FLOAT, false, 16),
-    ("a_color", 4, glow::UNSIGNED_BYTE, true, 24),
+    ("a_param", 4, glow::FLOAT, false, 24),
+    ("a_color", 4, glow::UNSIGNED_BYTE, true, 40),
+    ("a_color2", 4, glow::UNSIGNED_BYTE, true, 44),
 ];
 
 const IMAGE_ATTRIBS: &[Attrib] = &[
@@ -341,6 +531,11 @@ unsafe fn pass(
 impl Renderer {
     pub fn new(egl: &EglContext) -> Result<Self, String> {
         let gl = unsafe { glow::Context::from_loader_function(|s| egl.proc_address(s)) };
+        Self::from_gl(gl)
+    }
+
+    /// current にしてあるコンテキストの `gl` で作る。
+    pub fn from_gl(gl: glow::Context) -> Result<Self, String> {
         unsafe {
             // 四角形 1 つ = 頂点 4 つ = 三角形 2 つ。インデックスは固定なので最初に 1 回だけ送る。
             let mut indices = Vec::with_capacity(MAX_QUADS * 6);
@@ -551,8 +746,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vertex_is_28_bytes() {
-        assert_eq!(std::mem::size_of::<Vertex>(), 28);
+    fn vertex_is_48_bytes() {
+        assert_eq!(std::mem::size_of::<Vertex>(), 48);
     }
 
     #[test]
@@ -590,7 +785,8 @@ mod tests {
         assert_eq!(v[0].pos, [9.0, 19.0]);
         assert_eq!(v[3].pos, [51.0, 41.0]);
         assert_eq!(v[0].local, [-21.0, -11.0]);
-        assert_eq!(v[0].shape, [-20.0, 10.0]);
+        assert_eq!(v[0].shape, [20.0, 10.0]);
+        assert_eq!(v[0].param[1], KIND_BOX);
     }
 
     #[test]

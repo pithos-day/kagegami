@@ -16,8 +16,10 @@ ffi.cdef [[
 typedef struct {
   float px, py;
   float lx, ly;
-  float sl, sr;
+  float sx, sy;
+  float e, k, gx, gy;
   uint8_t r, g, b, a;
+  uint8_t r2, g2, b2, a2;
 } kagegami_vertex;
 typedef struct {
   float px, py;
@@ -36,15 +38,29 @@ ptr, image_ptr = nil, nil
 local IMAGE_INDEX, IMAGE_W, IMAGE_H = images.index, images.w, images.h
 images = nil
 
--- render.rs の AA_PAD / FILL_RADIUS / MIN_HALF_SIZE と同じ値。
+-- render.rs の AA_PAD / FILL_RADIUS / MIN_HALF_SIZE / MAX_MITER / MIN_EDGE と同じ値。
 local AA_PAD = 1.0
 local FILL_RADIUS = 8192.0
 local MIN_HALF_SIZE = 1e-4
+local MAX_MITER = 4.0
+local MIN_EDGE = 1e-4
+local PI = 3.14159265358979
+
+-- 図形の種類（render.rs の KIND_*）。
+local CAPSULE, BOX, ELLIPSE, ARC, POLYGON, RADIAL = 0, 1, 2, 3, 4, 16
+
+-- polygon の頂点の数の上限。
+local MAX_VERTICES = 1024
 
 local n = 0 -- 書き込み済みの図形の頂点数
 local ni = 0 -- 書き込み済みの画像の頂点数
 local cur = -1 -- 書き込み済みの画像の番号
 local cr, cg, cb, ca = 255, 255, 255, 255
+-- グラデーション: gmode は 0（なし）・1（線形）・2（放射状）。終わりの色は cr2〜ca2。
+-- 線形は t = (x - gx0) * gdx + (y - gy0) * gdy、放射状は ((x - gx0) * gdx, (y - gy0) * gdx) の長さが t。
+local gmode = 0
+local gx0, gy0, gdx, gdy = 0, 0, 0, 0
+local cr2, cg2, cb2, ca2 = 255, 255, 255, 255
 
 local function flush_images()
   if ni > 0 then
@@ -91,10 +107,22 @@ local function too_many(name, max, ...)
   end
 end
 
-local function put(px, py, lx, ly, sl, sr)
+-- 図形の頂点を 1 つ書く。k は図形の種類、e は図形ごとの値（render.rs の Vertex の param[0]）。
+local function put(px, py, lx, ly, sx, sy, k, e)
   local v = buf[n]
-  v.px, v.py, v.lx, v.ly, v.sl, v.sr = px, py, lx, ly, sl, sr
+  v.px, v.py, v.lx, v.ly, v.sx, v.sy, v.e = px, py, lx, ly, sx, sy, e
   v.r, v.g, v.b, v.a = cr, cg, cb, ca
+  if gmode == 0 then
+    v.k, v.gx, v.gy = k, 0, 0
+    v.r2, v.g2, v.b2, v.a2 = cr, cg, cb, ca
+  else
+    if gmode == 1 then
+      v.k, v.gx, v.gy = k, (px - gx0) * gdx + (py - gy0) * gdy, 0
+    else
+      v.k, v.gx, v.gy = k + RADIAL, (px - gx0) * gdx, (py - gy0) * gdx
+    end
+    v.r2, v.g2, v.b2, v.a2 = cr2, cg2, cb2, ca2
+  end
   n = n + 1
 end
 
@@ -102,10 +130,10 @@ local function circle_at(x, y, r)
   if not (r > 0) then r = 0 end
   local e = r + AA_PAD
   reserve()
-  put(x - e, y - e, -e, -e, 0, r)
-  put(x + e, y - e, e, -e, 0, r)
-  put(x - e, y + e, -e, e, 0, r)
-  put(x + e, y + e, e, e, 0, r)
+  put(x - e, y - e, -e, -e, 0, r, CAPSULE, 0)
+  put(x + e, y - e, e, -e, 0, r, CAPSULE, 0)
+  put(x - e, y + e, -e, e, 0, r, CAPSULE, 0)
+  put(x + e, y + e, e, e, 0, r, CAPSULE, 0)
 end
 
 local api = {}
@@ -118,6 +146,51 @@ function api.color(r, g, b, a, ...)
   cg = to_u8(num(g, "color"))
   cb = to_u8(num(b, "color"))
   ca = a == nil and 255 or to_u8(num(a, "color"))
+  gmode = 0
+end
+
+-- グラデーションの終わりの色を決める。直接 api.* から呼ぶ（エラーの位置を呼び出し元にするため）。
+local function end_color(name, r, g, b, a)
+  cr2 = to_u8(num(r, name))
+  cg2 = to_u8(num(g, name))
+  cb2 = to_u8(num(b, name))
+  ca2 = a == nil and 255 or to_u8(num(a, name))
+end
+
+-- 始点 (x1, y1) が color の色、終点 (x2, y2) が引数の色の線形のグラデーション。次の color まで効く。
+-- 始点と終点が同じ（や NaN）なら、終わりの色で塗る。
+function api.gradient(x1, y1, x2, y2, r, g, b, a, ...)
+  if select("#", ...) > 0 then too_many("gradient", 8, ...) end
+  num(x1, "gradient"); num(y1, "gradient"); num(x2, "gradient"); num(y2, "gradient")
+  num(r, "gradient"); num(g, "gradient"); num(b, "gradient")
+  if a ~= nil then num(a, "gradient") end
+  end_color("gradient", r, g, b, a)
+  local dx, dy = x2 - x1, y2 - y1
+  local len2 = dx * dx + dy * dy
+  if not (len2 > 1e-12 and len2 < 1e300 and x1 == x1 and y1 == y1) then
+    gmode = 0
+    cr, cg, cb, ca = cr2, cg2, cb2, ca2
+    return
+  end
+  gmode = 1
+  gx0, gy0, gdx, gdy = x1, y1, dx / len2, dy / len2
+end
+
+-- 中心 (x, y) が color の色、半径 radius の円周が引数の色の放射状のグラデーション。次の color まで効く。
+-- 半径が 0 以下（や NaN）なら、終わりの色で塗る。
+function api.radial(x, y, radius, r, g, b, a, ...)
+  if select("#", ...) > 0 then too_many("radial", 7, ...) end
+  num(x, "radial"); num(y, "radial"); num(radius, "radial")
+  num(r, "radial"); num(g, "radial"); num(b, "radial")
+  if a ~= nil then num(a, "radial") end
+  end_color("radial", r, g, b, a)
+  if not (radius > 1e-6 and radius < 1e300 and x == x and y == y) then
+    gmode = 0
+    cr, cg, cb, ca = cr2, cg2, cb2, ca2
+    return
+  end
+  gmode = 2
+  gx0, gy0, gdx = x, y, 1 / radius
 end
 
 function api.circle(x, y, r, ...)
@@ -139,10 +212,22 @@ function api.line(x1, y1, x2, y2, w, ...)
   local nx, ny = -uy, ux
   local e = hw + AA_PAD
   reserve()
-  put(x1 - ux * e - nx * e, y1 - uy * e - ny * e, -e, -e, len, hw)
-  put(x2 + ux * e - nx * e, y2 + uy * e - ny * e, len + e, -e, len, hw)
-  put(x1 - ux * e + nx * e, y1 - uy * e + ny * e, -e, e, len, hw)
-  put(x2 + ux * e + nx * e, y2 + uy * e + ny * e, len + e, e, len, hw)
+  put(x1 - ux * e - nx * e, y1 - uy * e - ny * e, -e, -e, len, hw, CAPSULE, 0)
+  put(x2 + ux * e - nx * e, y2 + uy * e - ny * e, len + e, -e, len, hw, CAPSULE, 0)
+  put(x1 - ux * e + nx * e, y1 - uy * e + ny * e, -e, e, len, hw, CAPSULE, 0)
+  put(x2 + ux * e + nx * e, y2 + uy * e + ny * e, len + e, e, len, hw, CAPSULE, 0)
+end
+
+-- 中心 (cx, cy)、半分の大きさ (hx, hy) の箱を angle 回した四角形（AA の分だけ広げる）。
+local function rotated_box(cx, cy, hx, hy, angle, k)
+  local c, s = cos(angle), sin(angle)
+  local ex, ey = hx + AA_PAD, hy + AA_PAD
+  reserve()
+  -- ローカル座標 (lx, ly) を (cx + lx*c - ly*s, cy + lx*s + ly*c) に置く。
+  put(cx - ex * c + ey * s, cy - ex * s - ey * c, -ex, -ey, hx, hy, k, 0)
+  put(cx + ex * c + ey * s, cy + ex * s - ey * c, ex, -ey, hx, hy, k, 0)
+  put(cx - ex * c - ey * s, cy - ex * s + ey * c, -ex, ey, hx, hy, k, 0)
+  put(cx + ex * c - ey * s, cy + ex * s + ey * c, ex, ey, hx, hy, k, 0)
 end
 
 -- angle を渡したときは、値が 0 でも回転した矩形として描く（縁にアンチエイリアスが付く）。
@@ -152,15 +237,7 @@ local function rotated_rect(x, y, w, h, angle)
   local hy = (h < 0 and -h or h) * 0.5
   -- NaN もここで弾く。
   if not (hx >= MIN_HALF_SIZE and hy >= MIN_HALF_SIZE) then return end
-  local cx, cy = x + w * 0.5, y + h * 0.5
-  local c, s = cos(angle), sin(angle)
-  local ex, ey = hx + AA_PAD, hy + AA_PAD
-  reserve()
-  -- ローカル座標 (lx, ly) を (cx + lx*c - ly*s, cy + lx*s + ly*c) に置く。
-  put(cx - ex * c + ey * s, cy - ex * s - ey * c, -ex, -ey, -hx, hy)
-  put(cx + ex * c + ey * s, cy + ex * s - ey * c, ex, -ey, -hx, hy)
-  put(cx - ex * c - ey * s, cy - ex * s + ey * c, -ex, ey, -hx, hy)
-  put(cx + ex * c - ey * s, cy + ex * s + ey * c, ex, ey, -hx, hy)
+  rotated_box(x + w * 0.5, y + h * 0.5, hx, hy, angle, BOX)
 end
 
 function api.rect(x, y, w, h, angle, ...)
@@ -170,10 +247,154 @@ function api.rect(x, y, w, h, angle, ...)
     return rotated_rect(x, y, w, h, num(angle, "rect"))
   end
   reserve()
-  put(x, y, 0, 0, 0, FILL_RADIUS)
-  put(x + w, y, 0, 0, 0, FILL_RADIUS)
-  put(x, y + h, 0, 0, 0, FILL_RADIUS)
-  put(x + w, y + h, 0, 0, 0, FILL_RADIUS)
+  put(x, y, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
+  put(x + w, y, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
+  put(x, y + h, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
+  put(x + w, y + h, 0, 0, 0, FILL_RADIUS, CAPSULE, 0)
+end
+
+-- 中心 (x, y)、半径 (rx, ry) の楕円。angle を渡すと中心のまわりに回す（rect と同じ向き）。
+-- 半径が MIN_HALF_SIZE より小さい（や NaN）なら描かない。
+function api.ellipse(x, y, rx, ry, angle, ...)
+  if select("#", ...) > 0 then too_many("ellipse", 5, ...) end
+  num(x, "ellipse"); num(y, "ellipse"); num(rx, "ellipse"); num(ry, "ellipse")
+  if angle == nil then
+    angle = 0
+  else
+    num(angle, "ellipse")
+  end
+  if not (rx >= MIN_HALF_SIZE and ry >= MIN_HALF_SIZE) then return end
+  rotated_box(x, y, rx, ry, angle, ELLIPSE)
+end
+
+-- 中心 (x, y)、半径 r の円の、角度 start から sweep だけの弧を、太さ width（省略すると 1）で描く。
+-- 端は丸い。sweep が負なら反対向き、絶対値が 2π 以上なら輪になる。
+function api.arc(x, y, r, start, sweep, width, ...)
+  if select("#", ...) > 0 then too_many("arc", 6, ...) end
+  num(x, "arc"); num(y, "arc"); num(r, "arc"); num(start, "arc"); num(sweep, "arc")
+  local hw = (width == nil and 1 or num(width, "arc")) * 0.5
+  if not (hw > 0) then hw = 0 end
+  if not (r >= 0) then r = 0 end
+  local half = (sweep < 0 and -sweep or sweep) * 0.5
+  local mid = start + sweep * 0.5
+  -- NaN をここで弾く（mid が NaN なら sweep か start が NaN）。
+  if not (mid == mid) then return end
+  if half > PI then half = PI end
+  local sm, cm = sin(mid), cos(mid)
+  local sx = half >= PI * 0.5 and 1 or sin(half)
+  local x1 = r * sx + hw + AA_PAD
+  local y0 = r * cos(half) - hw - AA_PAD
+  local y1 = r + hw + AA_PAD
+  reserve()
+  -- ローカルの +y が弧の真ん中の向き (cos mid, sin mid)、+x が (-sin mid, cos mid)。
+  put(x + x1 * sm + y0 * cm, y - x1 * cm + y0 * sm, -x1, y0, r, hw, ARC, half)
+  put(x - x1 * sm + y0 * cm, y + x1 * cm + y0 * sm, x1, y0, r, hw, ARC, half)
+  put(x + x1 * sm + y1 * cm, y - x1 * cm + y1 * sm, -x1, y1, r, hw, ARC, half)
+  put(x - x1 * sm + y1 * cm, y + x1 * cm + y1 * sm, x1, y1, r, hw, ARC, half)
+end
+
+-- 多角形の作業用（呼ぶたびに作らないように使い回す）。0 始まり。
+local vx, vy = {}, {} -- 頂点
+local enx, eny, ec = {}, {}, {} -- 辺 k（頂点 k → k + 1）の外向きの単位法線と、距離 enx * x + eny * y - ec
+local qx, qy = {}, {} -- 外側へ広げた頂点
+
+-- vx, vy の m 個の頂点の凸多角形を描く。外周を AA_PAD だけ広げ、頂点 0 から扇形に分割した三角形を、
+-- 1 つずつ四角形（4 つ目の頂点を 3 つ目と重ねる）として描く。render.rs の Batch::polygon と同じ計算。
+local function fill_polygon(m)
+  -- 隣と近すぎる頂点を除く（最後と最初も）。
+  local cnt = 1
+  for i = 1, m - 1 do
+    local dx, dy = vx[i] - vx[cnt - 1], vy[i] - vy[cnt - 1]
+    if dx * dx + dy * dy >= MIN_EDGE * MIN_EDGE then
+      vx[cnt], vy[cnt] = vx[i], vy[i]
+      cnt = cnt + 1
+    end
+  end
+  while cnt > 1 do
+    local dx, dy = vx[0] - vx[cnt - 1], vy[0] - vy[cnt - 1]
+    if dx * dx + dy * dy >= MIN_EDGE * MIN_EDGE then break end
+    cnt = cnt - 1
+  end
+  if cnt < 3 then return end
+  local area2 = 0
+  for i = 0, cnt - 1 do
+    local j = i + 1
+    if j == cnt then j = 0 end
+    area2 = area2 + vx[i] * vy[j] - vx[j] * vy[i]
+  end
+  -- NaN もここで弾く。
+  local sign
+  if area2 > 1e-6 then
+    sign = 1
+  elseif area2 < -1e-6 then
+    sign = -1
+  else
+    return
+  end
+  for i = 0, cnt - 1 do
+    local j = i + 1
+    if j == cnt then j = 0 end
+    local dx, dy = vx[j] - vx[i], vy[j] - vy[i]
+    local len = sqrt(dx * dx + dy * dy)
+    local nx, ny = dy / len * sign, -dx / len * sign
+    enx[i], eny[i], ec[i] = nx, ny, nx * vx[i] + ny * vy[i]
+  end
+  local minm = 2 / (MAX_MITER * MAX_MITER)
+  for k = 0, cnt - 1 do
+    local p = k == 0 and cnt - 1 or k - 1
+    local ax, ay, bx, by = enx[p], eny[p], enx[k], eny[k]
+    local d = 1 + ax * bx + ay * by
+    if d < minm then d = minm end
+    local s = AA_PAD / d
+    qx[k], qy[k] = vx[k] + (ax + bx) * s, vy[k] + (ay + by) * s
+  end
+  local l = cnt - 1
+  local la, lb, lc, fa, fb, fc = enx[l], eny[l], ec[l], enx[0], eny[0], ec[0]
+  for i = 1, cnt - 2 do
+    local p, j = i - 1, i + 1
+    local pa, pb, pc = enx[p], eny[p], ec[p]
+    local ia, ib, ic = enx[i], eny[i], ec[i]
+    local ja, jb, jc = enx[j], eny[j], ec[j]
+    reserve()
+    for v = 0, 3 do
+      local k = v == 0 and 0 or (v == 1 and i or j)
+      local x, y = qx[k], qy[k]
+      put(x, y,
+        la * x + lb * y - lc, fa * x + fb * y - fc,
+        pa * x + pb * y - pc, ia * x + ib * y - ic,
+        POLYGON, ja * x + jb * y - jc)
+    end
+  end
+end
+
+function api.triangle(x1, y1, x2, y2, x3, y3, ...)
+  if select("#", ...) > 0 then too_many("triangle", 6, ...) end
+  vx[0], vy[0] = num(x1, "triangle"), num(y1, "triangle")
+  vx[1], vy[1] = num(x2, "triangle"), num(y2, "triangle")
+  vx[2], vy[2] = num(x3, "triangle"), num(y3, "triangle")
+  fill_polygon(3)
+end
+
+-- polygon(x1, y1, x2, y2, ...): 凸多角形。頂点は 3〜MAX_VERTICES 個。凸かは確かめない。
+function api.polygon(...)
+  local c = select("#", ...)
+  local a = { ... }
+  -- 後ろに付いた nil は数えない。
+  while c > 0 and a[c] == nil do c = c - 1 end
+  if c % 2 ~= 0 then
+    error("polygon: odd number of coordinates", 2)
+  end
+  local m = c / 2
+  if m < 3 then
+    error("polygon: at least 3 vertices expected, got " .. m, 2)
+  end
+  if m > MAX_VERTICES then
+    error("polygon: too many vertices (max " .. MAX_VERTICES .. ")", 2)
+  end
+  for i = 0, m - 1 do
+    vx[i], vy[i] = num(a[2 * i + 1], "polygon"), num(a[2 * i + 2], "polygon")
+  end
+  fill_polygon(m)
 end
 
 -- 画像の名前を番号にする。直接 api.* から呼ぶ（エラーの位置を呼び出し元にするため）。
@@ -285,6 +506,7 @@ local host = {}
 function host.begin()
   n, ni = 0, 0
   cr, cg, cb, ca = 255, 255, 255, 255
+  gmode = 0
 end
 
 host.finish = flush
