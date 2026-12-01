@@ -18,9 +18,9 @@ typedef struct {
   float lx, ly;
   float sx, sy;
   float e, k, gx, gy;
-  uint8_t r, g, b, a;
-  uint8_t r2, g2, b2, a2;
+  uint32_t c, c2;
 } kagegami_vertex;
+typedef union { uint8_t b[4]; uint32_t u; } kagegami_rgba;
 typedef struct {
   float px, py;
   float u, v;
@@ -61,6 +61,17 @@ local cr, cg, cb, ca = 255, 255, 255, 255
 local gmode = 0
 local gx0, gy0, gdx, gdy = 0, 0, 0, 0
 local cr2, cg2, cb2, ca2 = 255, 255, 255, 255
+
+-- 図形の頂点には、色を 4 バイトまとめて 1 回で書く（render.rs の Vertex の color・color2）。
+local rgba = ffi.new("kagegami_rgba")
+local function pack(r, g, b, a)
+  local p = rgba
+  p.b[0], p.b[1], p.b[2], p.b[3] = r, g, b, a
+  return p.u
+end
+local cpk = pack(255, 255, 255, 255) -- color の色
+local cpk2 = cpk -- グラデーションの終わりの色
+local WHITE = cpk
 
 local function flush_images()
   if ni > 0 then
@@ -111,17 +122,16 @@ end
 local function put(px, py, lx, ly, sx, sy, k, e)
   local v = buf[n]
   v.px, v.py, v.lx, v.ly, v.sx, v.sy, v.e = px, py, lx, ly, sx, sy, e
-  v.r, v.g, v.b, v.a = cr, cg, cb, ca
+  v.c = cpk
   if gmode == 0 then
-    v.k, v.gx, v.gy = k, 0, 0
-    v.r2, v.g2, v.b2, v.a2 = cr, cg, cb, ca
+    v.k, v.gx, v.gy, v.c2 = k, 0, 0, cpk
   else
     if gmode == 1 then
       v.k, v.gx, v.gy = k, (px - gx0) * gdx + (py - gy0) * gdy, 0
     else
       v.k, v.gx, v.gy = k + RADIAL, (px - gx0) * gdx, (py - gy0) * gdx
     end
-    v.r2, v.g2, v.b2, v.a2 = cr2, cg2, cb2, ca2
+    v.c2 = cpk2
   end
   n = n + 1
 end
@@ -146,6 +156,7 @@ function api.color(r, g, b, a, ...)
   cg = to_u8(num(g, "color"))
   cb = to_u8(num(b, "color"))
   ca = a == nil and 255 or to_u8(num(a, "color"))
+  cpk = pack(cr, cg, cb, ca)
   gmode = 0
 end
 
@@ -155,6 +166,7 @@ local function end_color(name, r, g, b, a)
   cg2 = to_u8(num(g, name))
   cb2 = to_u8(num(b, name))
   ca2 = a == nil and 255 or to_u8(num(a, name))
+  cpk2 = pack(cr2, cg2, cb2, ca2)
 end
 
 -- 始点 (x1, y1) が color の色、終点 (x2, y2) が引数の色の線形のグラデーション。次の color まで効く。
@@ -169,7 +181,7 @@ function api.gradient(x1, y1, x2, y2, r, g, b, a, ...)
   local len2 = dx * dx + dy * dy
   if not (len2 > 1e-12 and len2 < 1e300 and x1 == x1 and y1 == y1) then
     gmode = 0
-    cr, cg, cb, ca = cr2, cg2, cb2, ca2
+    cr, cg, cb, ca, cpk = cr2, cg2, cb2, ca2, cpk2
     return
   end
   gmode = 1
@@ -186,7 +198,7 @@ function api.radial(x, y, radius, r, g, b, a, ...)
   end_color("radial", r, g, b, a)
   if not (radius > 1e-6 and radius < 1e300 and x == x and y == y) then
     gmode = 0
-    cr, cg, cb, ca = cr2, cg2, cb2, ca2
+    cr, cg, cb, ca, cpk = cr2, cg2, cb2, ca2, cpk2
     return
   end
   gmode = 2
@@ -294,9 +306,11 @@ function api.arc(x, y, r, start, sweep, width, ...)
 end
 
 -- 多角形の作業用（呼ぶたびに作らないように使い回す）。0 始まり。
-local vx, vy = {}, {} -- 頂点
-local enx, eny, ec = {}, {}, {} -- 辺 k（頂点 k → k + 1）の外向きの単位法線と、距離 enx * x + eny * y - ec
-local qx, qy = {}, {} -- 外側へ広げた頂点
+local function scratch() return ffi.new("double[?]", MAX_VERTICES) end
+local vx, vy = scratch(), scratch() -- 頂点
+-- 辺 k（頂点 k → k + 1）の外向きの単位法線と、距離 enx * x + eny * y - ec
+local enx, eny, ec = scratch(), scratch(), scratch()
+local qx, qy = scratch(), scratch() -- 外側へ広げた頂点
 
 -- vx, vy の m 個の頂点の凸多角形を描く。外周を AA_PAD だけ広げ、頂点 0 から扇形に分割した三角形を、
 -- 1 つずつ四角形（4 つ目の頂点を 3 つ目と重ねる）として描く。render.rs の Batch::polygon と同じ計算。
@@ -367,18 +381,86 @@ local function fill_polygon(m)
   end
 end
 
+-- 三角形だけを描く。fill_polygon(3) と同じ計算を、ループを使わずに書いたもの（速さのため）。
+local function miter(x, y, ax, ay, bx, by)
+  local d = 1 + ax * bx + ay * by
+  local minm = 2 / (MAX_MITER * MAX_MITER)
+  if d < minm then d = minm end
+  local s = AA_PAD / d
+  return x + (ax + bx) * s, y + (ay + by) * s
+end
+
+local function fill_triangle(x1, y1, x2, y2, x3, y3)
+  local dx0, dy0 = x2 - x1, y2 - y1
+  local dx1, dy1 = x3 - x2, y3 - y2
+  local dx2, dy2 = x1 - x3, y1 - y3
+  local l0 = sqrt(dx0 * dx0 + dy0 * dy0)
+  local l1 = sqrt(dx1 * dx1 + dy1 * dy1)
+  local l2 = sqrt(dx2 * dx2 + dy2 * dy2)
+  -- 近すぎる頂点があれば描かない（fill_polygon では 1 つにまとめて、頂点が 3 つ未満になる）。
+  if not (l0 >= MIN_EDGE and l1 >= MIN_EDGE and l2 >= MIN_EDGE) then return end
+  local area2 = (x1 * y2 - x2 * y1) + (x2 * y3 - x3 * y2) + (x3 * y1 - x1 * y3)
+  local sign
+  if area2 > 1e-6 then
+    sign = 1
+  elseif area2 < -1e-6 then
+    sign = -1
+  else
+    return
+  end
+  local ax, ay = dy0 / l0 * sign, -dx0 / l0 * sign
+  local bx, by = dy1 / l1 * sign, -dx1 / l1 * sign
+  local cx, cy = dy2 / l2 * sign, -dx2 / l2 * sign
+  local ac, bc, cc = ax * x1 + ay * y1, bx * x2 + by * y2, cx * x3 + cy * y3
+  local q0x, q0y = miter(x1, y1, cx, cy, ax, ay)
+  local q1x, q1y = miter(x2, y2, ax, ay, bx, by)
+  local q2x, q2y = miter(x3, y3, bx, by, cx, cy)
+  reserve()
+  -- 距離は (辺 2, 辺 0, 辺 0, 辺 1, 辺 2)。fill_polygon の i = 1 のときと同じ並び。
+  local d0, d1, d2 = ax * q0x + ay * q0y - ac, bx * q0x + by * q0y - bc, cx * q0x + cy * q0y - cc
+  put(q0x, q0y, d2, d0, d0, d1, POLYGON, d2)
+  d0, d1, d2 = ax * q1x + ay * q1y - ac, bx * q1x + by * q1y - bc, cx * q1x + cy * q1y - cc
+  put(q1x, q1y, d2, d0, d0, d1, POLYGON, d2)
+  d0, d1, d2 = ax * q2x + ay * q2y - ac, bx * q2x + by * q2y - bc, cx * q2x + cy * q2y - cc
+  put(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
+  put(q2x, q2y, d2, d0, d0, d1, POLYGON, d2)
+end
+
 function api.triangle(x1, y1, x2, y2, x3, y3, ...)
   if select("#", ...) > 0 then too_many("triangle", 6, ...) end
-  vx[0], vy[0] = num(x1, "triangle"), num(y1, "triangle")
-  vx[1], vy[1] = num(x2, "triangle"), num(y2, "triangle")
-  vx[2], vy[2] = num(x3, "triangle"), num(y3, "triangle")
-  fill_polygon(3)
+  num(x1, "triangle"); num(y1, "triangle"); num(x2, "triangle")
+  num(y2, "triangle"); num(x3, "triangle"); num(y3, "triangle")
+  fill_triangle(x1, y1, x2, y2, x3, y3)
+end
+
+-- polygon の引数を写す表（1 始まり、使い回す）。{...} や変数の番号の select は JIT コンパイルされず、
+-- 呼び出し元のループごとインタープリターで動いて遅い。引数が少ないときは、8 個ずつ固定の引数で
+-- 受け取って写す（残りを渡し直すので、引数の数の 2 乗に比例する。多いときは {...} で写す）。
+local args = {}
+local GRAB_MAX = 64
+local function grab(k, x1, x2, x3, x4, x5, x6, x7, x8, ...)
+  local a = args
+  a[k], a[k + 1], a[k + 2], a[k + 3] = x1, x2, x3, x4
+  a[k + 4], a[k + 5], a[k + 6], a[k + 7] = x5, x6, x7, x8
+  if select("#", ...) > 0 then return grab(k + 8, ...) end
+end
+local function grab_many(c, ...)
+  local t, a = { ... }, args
+  for i = 1, c do a[i] = t[i] end
 end
 
 -- polygon(x1, y1, x2, y2, ...): 凸多角形。頂点は 3〜MAX_VERTICES 個。凸かは確かめない。
 function api.polygon(...)
   local c = select("#", ...)
-  local a = { ... }
+  if c > 2 * MAX_VERTICES + 64 then
+    error("polygon: too many vertices (max " .. MAX_VERTICES .. ")", 2)
+  end
+  if c <= GRAB_MAX then
+    grab(1, ...)
+  else
+    grab_many(c, ...)
+  end
+  local a = args
   -- 後ろに付いた nil は数えない。
   while c > 0 and a[c] == nil do c = c - 1 end
   if c % 2 ~= 0 then
@@ -505,7 +587,7 @@ local host = {}
 
 function host.begin()
   n, ni = 0, 0
-  cr, cg, cb, ca = 255, 255, 255, 255
+  cr, cg, cb, ca, cpk = 255, 255, 255, 255, WHITE
   gmode = 0
 end
 
