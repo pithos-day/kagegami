@@ -92,6 +92,67 @@ impl ShrinkPolicy {
     }
 }
 
+/// 1 つの `Vec` を縮めるための状態（#108・#137）。
+#[derive(Default)]
+struct Shrinker {
+    /// このフレームで入れた要素の最大。`clear()` で捨てた分も数える。
+    frame_peak: usize,
+    /// 縮める候補になったフレームの始めの時刻と、それから使った要素の最大（`extra` を足したもの）。
+    idle: Option<(Instant, usize)>,
+    /// 計測用（#138）: 前のフレームの始めの capacity。増えたら出力する。
+    #[cfg(feature = "gpu-bench")]
+    logged_capacity: usize,
+}
+
+impl Shrinker {
+    /// 捨てる前の長さを、このフレームで使った量として記録する。
+    fn record(&mut self, len: usize) {
+        self.frame_peak = self.frame_peak.max(len);
+    }
+
+    /// 空にした `v` を、前のフレームで使った量を見て縮める。capacity が「使った量 + `extra`」の
+    /// `ratio` 倍を超え、かつ `min` より大きい状態が `after` 続いたら、その間の最大（`min` 以上）に
+    /// 合わせて縮める。`extra` は、次のフレームの始めに確保する空き（図形の頂点の `PRELUDE_CAP`）。
+    fn end_frame<T>(
+        &mut self,
+        v: &mut Vec<T>,
+        p: ShrinkPolicy,
+        extra: usize,
+        min: usize,
+        now: Instant,
+        _name: &str,
+    ) {
+        let peak = std::mem::take(&mut self.frame_peak);
+        let cap = v.capacity();
+        #[cfg(feature = "gpu-bench")]
+        {
+            if cap > self.logged_capacity {
+                crate::stderr::elog!("grow: {_name} capacity {} -> {cap}", self.logged_capacity);
+            }
+            self.logged_capacity = cap;
+        }
+        let needed = peak + extra;
+        if cap <= min || cap <= needed.saturating_mul(p.ratio) {
+            self.idle = None;
+            return;
+        }
+        let (since, max) = self.idle.get_or_insert((now, needed));
+        *max = (*max).max(needed);
+        if now.saturating_duration_since(*since) < p.after {
+            return;
+        }
+        let target = (*max).max(min);
+        self.idle = None;
+        debug_assert!(v.is_empty());
+        v.shrink_to(target);
+        #[cfg(feature = "gpu-bench")]
+        {
+            crate::stderr::elog!("shrink: {_name} capacity {cap} -> {}", v.capacity());
+            self.logged_capacity = v.capacity();
+        }
+    }
+}
+
 /// スクリプトが 1 フレームで積んだ描画命令。`segments` の順に描く。
 pub struct DrawList {
     pub clear: Option<[f32; 3]>,
@@ -99,14 +160,10 @@ pub struct DrawList {
     pub images: Vec<ImageVertex>,
     pub segments: Vec<Segment>,
     blend: Blend,
-    /// このフレームで `batch.vertices` に入れた頂点の最大。`clear()` で捨てた分も数える。
-    frame_peak: usize,
     shrink: ShrinkPolicy,
-    /// 縮める候補になったフレームの始めの時刻と、それから使った頂点の最大（`PRELUDE_CAP` を足したもの）。
-    idle: Option<(Instant, usize)>,
-    /// 計測用（#138）: 前のフレームの始めの capacity。増えたら出力する。
-    #[cfg(feature = "gpu-bench")]
-    logged_capacity: usize,
+    shrink_vertices: Shrinker,
+    shrink_images: Shrinker,
+    shrink_segments: Shrinker,
 }
 
 /// フレームの始めの状態（`reset` の後と同じ）。今の色は白、混ぜ方は `Blend::Alpha`。
@@ -121,68 +178,52 @@ impl Default for DrawList {
             images: Vec::new(),
             segments: Vec::new(),
             blend: Blend::Alpha,
-            frame_peak: 0,
             shrink: ShrinkPolicy::default(),
-            idle: None,
-            #[cfg(feature = "gpu-bench")]
-            logged_capacity: 0,
+            shrink_vertices: Shrinker::default(),
+            shrink_images: Shrinker::default(),
+            shrink_segments: Shrinker::default(),
         }
     }
 }
 
 impl DrawList {
-    /// フレームの始めの状態（`default` と同じ）に戻す。図形の頂点の列は、`now` で縮める条件
-    /// （`ShrinkPolicy`）を満たしたときだけ縮め、それ以外は確保した領域を残す。
+    /// フレームの始めの状態（`default` と同じ）に戻す。図形の頂点・画像の頂点・区間の列は、`now` で
+    /// 縮める条件（`ShrinkPolicy`）を満たしたときだけ縮め、それ以外は確保した領域を残す（#108・#137）。
     ///
-    /// 縮めると、prelude が持つ書き込み先（`ShapeCursor` の `buf`）は解放済みの領域を指すので、
-    /// Lua を動かす前に必ず `restart_shapes` を呼ぶ（`Script::frame`）。
+    /// 図形の頂点の列を縮めると、prelude が持つ書き込み先（`ShapeCursor` の `buf`）は解放済みの領域を
+    /// 指すので、Lua を動かす前に必ず `restart_shapes` を呼ぶ（`Script::frame`）。
     fn reset(&mut self, now: Instant) {
         self.discard();
-        let peak = std::mem::take(&mut self.frame_peak);
-        self.maybe_shrink(peak, now);
+        let p = self.shrink;
+        self.shrink_vertices.end_frame(
+            &mut self.batch.vertices,
+            p,
+            PRELUDE_CAP,
+            p.min_capacity,
+            now,
+            "vertices",
+        );
+        // 画像も 1 枚 4 頂点なので、下限は図形の頂点と同じ数にする。区間は四角形の数と同じ単位。
+        self.shrink_images
+            .end_frame(&mut self.images, p, 0, p.min_capacity, now, "images");
+        self.shrink_segments.end_frame(
+            &mut self.segments,
+            p,
+            0,
+            p.min_capacity / 4,
+            now,
+            "segments",
+        );
         self.clear = None;
         self.batch.color = [255; 4];
         self.blend = Blend::Alpha;
     }
 
-    /// 前のフレームで使った頂点の最大 `peak` を見て、`batch.vertices` を縮める（#108）。capacity が
-    /// `peak + PRELUDE_CAP` の `ratio` 倍を超え、かつ `min_capacity` より大きい状態が `after` 続いたら、
-    /// その間の最大（`min_capacity` 以上）に合わせて縮める。
-    fn maybe_shrink(&mut self, peak: usize, now: Instant) {
-        let p = self.shrink;
-        let v = &mut self.batch.vertices;
-        let cap = v.capacity();
-        #[cfg(feature = "gpu-bench")]
-        {
-            if cap > self.logged_capacity {
-                crate::stderr::elog!("grow: vertices capacity {} -> {cap}", self.logged_capacity);
-            }
-            self.logged_capacity = cap;
-        }
-        let needed = peak + PRELUDE_CAP;
-        if cap <= p.min_capacity || cap <= needed.saturating_mul(p.ratio) {
-            self.idle = None;
-            return;
-        }
-        let (since, max) = self.idle.get_or_insert((now, needed));
-        *max = (*max).max(needed);
-        if now.saturating_duration_since(*since) < p.after {
-            return;
-        }
-        let target = (*max).max(p.min_capacity);
-        self.idle = None;
-        debug_assert!(v.is_empty());
-        v.shrink_to(target);
-        #[cfg(feature = "gpu-bench")]
-        {
-            crate::stderr::elog!("shrink: vertices capacity {cap} -> {}", v.capacity());
-            self.logged_capacity = v.capacity();
-        }
-    }
-
     /// 積んだ図形と画像を捨てる（`clear`）。
     fn discard(&mut self) {
-        self.frame_peak = self.frame_peak.max(self.batch.vertices.len());
+        self.shrink_vertices.record(self.batch.vertices.len());
+        self.shrink_images.record(self.images.len());
+        self.shrink_segments.record(self.segments.len());
         self.batch.vertices.clear();
         self.images.clear();
         self.segments.clear();
