@@ -675,4 +675,26 @@ pub mod tests {
         assert_eq!(Source::disk().read(&p).err().unwrap(), want);
         assert_eq!(Source::open(&p).err().unwrap(), want);
     }
+
+    #[test]
+    fn symlinks_to_regular_files_are_read() {
+        let d = Dir::new("symlink");
+        let target = d.write("a.png", b"png");
+        let link = d.0.join("b.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(Source::disk().read(&link).unwrap(), b"png");
+        let dir_link = d.0.join("dir");
+        std::os::unix::fs::symlink(&d.0, &dir_link).unwrap();
+        let e = Source::disk().read(&dir_link).err().unwrap();
+        assert_eq!(e, format!("{}: not a regular file", dir_link.display()));
+    }
+
+    #[test]
+    fn files_longer_than_their_reported_size_stop_at_the_limit() {
+        // procfs のファイルは大きさが 0 と報告される。読んだ量で上限を確かめる。
+        let p = Path::new("/proc/self/maps");
+        assert_eq!(std::fs::metadata(p).unwrap().len(), 0);
+        let e = read_regular_file(p, 16).err().unwrap();
+        assert!(e.starts_with("the file is over "), "{e}");
+    }
 }
