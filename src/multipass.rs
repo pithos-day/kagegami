@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::directive::{
-    self, BUFFER_NAMES, BufferRef, CUBEMAP_NAME, CubemapRef, GlslHeader, ImageSpec, NoiseRef,
+    self, BUFFER_NAMES, BufferRef, CUBEMAP_NAME, CubemapRef, FileDecl, GlslHeader, ImageSpec,
+    NoiseRef,
 };
 use crate::source::Source;
 
@@ -130,80 +131,30 @@ impl ShaderFiles {
         let mut buffers: [Option<PassFile>; 4] = Default::default();
         for (i, decl) in image.header.buffers.iter().enumerate() {
             let Some(decl) = decl else { continue };
-            let p = decl.resolve(path);
-            watch.push(p.clone());
-            let src = source.read_to_string(&p).map_err(|e| {
-                format!(
-                    "{}:{}: @{}: {e}",
-                    path.display(),
-                    decl.line,
-                    BUFFER_NAMES[i]
-                )
-            })?;
-            let header = parse(source, &p, &src)?;
-            if let Some((line, name)) = header.first_pass_decl() {
-                return Err(format!(
-                    "{}:{line}: {name} can only be written in the Image file ({})",
-                    p.display(),
-                    path.display()
-                ));
-            }
-            let pass = PassFile {
-                path: p,
-                src,
-                header,
-            };
-            watch_images(&pass, watch);
-            buffers[i] = Some(pass);
+            buffers[i] = Some(read_pass(source, path, decl, BUFFER_NAMES[i], watch)?);
         }
 
         let cubemap = match &image.header.cubemap {
-            Some(decl) => {
-                let p = decl.resolve(path);
-                watch.push(p.clone());
-                let src = source.read_to_string(&p).map_err(|e| {
-                    format!("{}:{}: @{CUBEMAP_NAME}: {e}", path.display(), decl.line)
-                })?;
-                let header = parse(source, &p, &src)?;
-                if let Some((line, name)) = header.first_pass_decl() {
-                    return Err(format!(
-                        "{}:{line}: {name} can only be written in the Image file ({})",
-                        p.display(),
-                        path.display()
-                    ));
-                }
-                let pass = PassFile {
-                    path: p,
-                    src,
-                    header,
-                };
-                watch_images(&pass, watch);
-                Some(pass)
-            }
+            Some(decl) => Some(read_pass(source, path, decl, CUBEMAP_NAME, watch)?),
             None => None,
         };
 
         let common = match &image.header.common {
             Some(decl) => {
-                let p = decl.resolve(path);
-                watch.push(p.clone());
-                let src = source
-                    .read_to_string(&p)
-                    .map_err(|e| format!("{}:{}: @common: {e}", path.display(), decl.line))?;
-                let header = parse(source, &p, &src)?;
-                if let Some((line, name)) = header.first_pass_decl() {
+                let file = read_decl(source, path, decl, "common", watch)?;
+                if let Some((line, name)) = file.header.first_pass_decl() {
                     return Err(format!(
                         "{}:{line}: {name} cannot be written in the Common file",
-                        p.display()
+                        file.path.display()
                     ));
                 }
-                if let Some((line, ch)) = header.first_channel() {
+                if let Some((line, ch)) = file.header.first_channel() {
                     return Err(format!(
                         "{}:{line}: @iChannel{ch} cannot be written in the Common file",
-                        p.display()
+                        file.path.display()
                     ));
                 }
-                Some((p, src))
+                Some((file.path, file.src))
             }
             None => None,
         };
@@ -306,6 +257,44 @@ impl ShaderFiles {
         }
         key
     }
+}
+
+/// Image のファイル `image` に `@{name}` で指定されたファイルを読む。
+/// 読む前に、そのパスを `watch` へ足す。
+fn read_decl(
+    source: &Source,
+    image: &Path,
+    decl: &FileDecl,
+    name: &str,
+    watch: &mut Vec<PathBuf>,
+) -> Result<PassFile, String> {
+    let path = decl.resolve(image);
+    watch.push(path.clone());
+    let src = source
+        .read_to_string(&path)
+        .map_err(|e| format!("{}:{}: @{name}: {e}", image.display(), decl.line))?;
+    let header = parse(source, &path, &src)?;
+    Ok(PassFile { path, src, header })
+}
+
+/// バッファー・Cubemap A のパスのファイルを読み、そこから指定された画像を `watch` へ足す。
+fn read_pass(
+    source: &Source,
+    image: &Path,
+    decl: &FileDecl,
+    name: &str,
+    watch: &mut Vec<PathBuf>,
+) -> Result<PassFile, String> {
+    let pass = read_decl(source, image, decl, name, watch)?;
+    if let Some((line, found)) = pass.header.first_pass_decl() {
+        return Err(format!(
+            "{}:{line}: {found} can only be written in the Image file ({})",
+            pass.path.display(),
+            image.display()
+        ));
+    }
+    watch_images(&pass, watch);
+    Ok(pass)
 }
 
 fn watch_images(pass: &PassFile, watch: &mut Vec<PathBuf>) {
