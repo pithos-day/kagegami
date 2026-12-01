@@ -228,16 +228,16 @@ fn polygons_count_toward_the_shape_limit() {
 }
 
 /// GPU で描いて確かめるテスト。EGL の surfaceless のディスプレイ（Mesa）が使えなければ、何もせずに通す。
-mod gpu {
+pub(super) mod gpu {
     use super::*;
     use crate::gpu_test;
     use crate::render::Renderer;
 
-    const W: u32 = 200;
-    const H: u32 = 200;
+    pub(crate) const W: u32 = 200;
+    pub(crate) const H: u32 = 200;
 
     /// 壁紙 `src` の 1 フレーム目を W×H に描き、画面の左上を原点とした RGBA を返す。
-    fn render(src: &str) -> Option<Vec<[u8; 4]>> {
+    pub(crate) fn render(src: &str) -> Option<Vec<[u8; 4]>> {
         let Some((egl, gl)) = gpu_test::context() else {
             eprintln!("skipped: no surfaceless EGL display");
             return None;
@@ -265,7 +265,7 @@ mod gpu {
         )
     }
 
-    fn at(img: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
+    pub(crate) fn at(img: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
         img[(y * W + x) as usize]
     }
 

@@ -141,3 +141,65 @@ fn draw_call_cost() {
         eprintln!("{label}: {ns:.2} ns per call");
     }
 }
+
+/// 変換を掛けた描画関数と、変換の関数の 1 回の呼び出しにかかる時間（#85）。
+#[test]
+#[ignore]
+fn transform_call_cost() {
+    for (label, setup, call) in [
+        ("translate", "", "translate(1, 0)"),
+        ("rotate", "", "rotate(0.001)"),
+        ("scale", "", "scale(1.0001)"),
+        ("push+pop", "", "push() pop()"),
+        (
+            "transformPoint",
+            "rotate(0.3)",
+            "local x, y = transformPoint(i, 0)",
+        ),
+        ("translated circle", "translate(5, 5)", "circle(i, 0, 2)"),
+        (
+            "transformed circle",
+            "rotate(0.3) scale(1.5, 0.8)",
+            "circle(i, 0, 2)",
+        ),
+        (
+            "transformed line",
+            "rotate(0.3) scale(1.5, 0.8)",
+            "line(i, 0, i, 10, 1)",
+        ),
+        (
+            "transformed rect",
+            "rotate(0.3) scale(1.5, 0.8)",
+            "rect(i, 0, 10, 10)",
+        ),
+        (
+            "transformed triangle",
+            "rotate(0.3) scale(1.5, 0.8)",
+            "triangle(i, 0, i + 10, 0, i, 10)",
+        ),
+        (
+            "transformed polygon(8)",
+            "rotate(0.3) scale(1.5, 0.8)",
+            "polygon(i, 0, i + 5, -2, i + 10, 0, i + 12, 5, i + 10, 10, i + 5, 12, i, 10, i - 2, 5)",
+        ),
+    ] {
+        let s = Script::from_source(
+            &format!("function draw() {setup} for i = 1, 10000 do {call} end end"),
+            "calls",
+            "B",
+            1,
+            (1920, 1080),
+        )
+        .unwrap();
+        for _ in 0..20 {
+            drop(s.frame(0.0).unwrap());
+        }
+        let n = 500;
+        let t = Instant::now();
+        for _ in 0..n {
+            drop(s.frame(0.0).unwrap());
+        }
+        let ns = t.elapsed().as_secs_f64() * 1e9 / (n as f64 * 10000.0);
+        eprintln!("{label}: {ns:.2} ns per call");
+    }
+}

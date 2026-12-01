@@ -1,4 +1,4 @@
-//! GLES3 のコンテキストでの 2D 描画（シェーダーは GLSL ES 1.00）。
+//! GLES3 のコンテキストでの 2D 描画（シェーダーは GLSL ES 3.00）。
 //!
 //! 図形は SDF として、1 図形 = 1 四角形で描く。図形の種類は頂点の `param[1]`（`KIND_*`）で分ける。
 //! - カプセル（線分を太らせた形）: 円は長さ 0 のカプセル、線は丸い端のカプセル、矩形は判定を常に内側にした四角形
@@ -7,6 +7,12 @@
 //! - 三角形・凸多角形: 4 つ目の頂点を 3 つ目と重ねて三角形 1 つとして描く。外周の辺までの距離を頂点で補間する
 //!
 //! 頂点はまとめて 1 回の draw call で送る。
+//!
+//! 座標変換（`translate`・`rotate`・`scale`）は、頂点の位置だけに掛ける。ローカル座標は変えないので、
+//! 図形は変換どおりの形（円は楕円、線の端は楕円の丸み）になる。距離はローカル座標の単位なので、
+//! 変換を掛けた図形（`KIND_TRANSFORMED` を足したもの）は、ローカル座標の微分と距離の向きから、
+//! AA の幅を画面のピクセルに直す。距離そのものを微分しないのは、距離の勾配が図形の芯で不連続で、
+//! 細い図形の見た目が変わるため（#85）。三角形・多角形は、頂点を変換してから画面の座標で描く。
 //! グラデーション（線形・放射状）は、2 つ目の色と、位置から求めた値 t を頂点に持たせて描く。
 //!
 //! 画像（`image`・`subimage`）は別の頂点の形と別のシェーダーで描く（図形の頂点を大きくしないため）。
@@ -35,6 +41,9 @@ pub const KIND_POLYGON: f32 = 4.0;
 /// 放射状のグラデーションのとき、図形の種類に足す値。
 #[cfg(test)]
 pub const KIND_RADIAL: f32 = 16.0;
+/// 拡大縮小・回転を含む変換を掛けた図形のとき、図形の種類に足す値。
+#[cfg(test)]
+pub const KIND_TRANSFORMED: f32 = 32.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -68,6 +77,7 @@ pub struct ImageVertex {
     /// 回転した画像の、中心を原点としたローカル座標（ピクセル）。回していなければ 0。
     pub local: [f32; 2],
     /// 回転した画像の半分の幅・高さ。0 なら回していない画像で、縁にアンチエイリアスを付けない。
+    /// 拡大縮小・回転を含む変換を掛けた画像は、y を負にする（AA の幅を画面のピクセルに直す）。
     pub half: [f32; 2],
     pub color: [u8; 4],
 }
@@ -320,19 +330,19 @@ pub fn color_u8(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     [c(r), c(g), c(b), c(a)]
 }
 
-const VERT: &str = r#"
-attribute vec2 a_pos;
-attribute vec2 a_local;
-attribute vec2 a_shape;
-attribute vec4 a_param;
-attribute vec4 a_color;
-attribute vec4 a_color2;
+const VERT: &str = r#"#version 300 es
+in vec2 a_pos;
+in vec2 a_local;
+in vec2 a_shape;
+in vec4 a_param;
+in vec4 a_color;
+in vec4 a_color2;
 uniform vec2 u_res;
-varying vec4 v_geom;
-varying vec4 v_param;
-varying vec2 v_arc;
-varying vec4 v_color;
-varying vec4 v_color2;
+out vec4 v_geom;
+out vec4 v_param;
+out vec2 v_arc;
+out vec4 v_color;
+out vec4 v_color2;
 void main() {
     v_geom = vec4(a_local, a_shape);
     v_param = a_param;
@@ -346,65 +356,82 @@ void main() {
 }
 "#;
 
-const FRAG: &str = r#"
-#ifdef GL_FRAGMENT_PRECISION_HIGH
+const FRAG: &str = r#"#version 300 es
 precision highp float;
-#else
-precision mediump float;
-#endif
-varying vec4 v_geom;
-varying vec4 v_param;
-varying vec2 v_arc;
-varying vec4 v_color;
-varying vec4 v_color2;
+in vec4 v_geom;
+in vec4 v_param;
+in vec2 v_arc;
+in vec4 v_color;
+in vec4 v_color2;
+out vec4 o_color;
 void main() {
     vec2 p = v_geom.xy;
     vec2 s = v_geom.zw;
     float kind = floor(v_param.y + 0.5);
+    float transformed = step(31.5, kind);
+    kind -= 32.0 * transformed;
     float radial = step(15.5, kind);
     kind -= 16.0 * radial;
+    // sg は p の各成分の符号。abs(p) で折り返した形の、距離の向き（n）を p の向きに戻すのに使う。
+    vec2 sg = vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
     float d;
+    // n はローカル座標での距離の向き（長さは問わない）。0 なら向きを求めない（多角形）。
+    vec2 n = vec2(0.0);
     if (kind < 0.5) {
         // カプセル: 長さ s.x の線分を半径 s.y で太らせた形。
-        float dx = p.x - clamp(p.x, 0.0, s.x);
-        d = length(vec2(dx, p.y)) - s.y;
+        vec2 v = vec2(p.x - clamp(p.x, 0.0, s.x), p.y);
+        d = length(v) - s.y;
+        n = v;
     } else if (kind < 1.5) {
         // 回転した矩形: 半分の大きさ s の箱の SDF。
         vec2 q = abs(p) - s;
         d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+        n = sg * (max(q.x, q.y) > 0.0 ? max(q, 0.0) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0)));
     } else if (kind < 2.5) {
         // 楕円: f = |p / s| - 1 を勾配の長さで割った近似の距離。m で割って値を 1 程度に保つ。
         vec2 q = p / s;
         float k0 = length(q);
         float m = min(s.x, s.y);
-        float k1 = length(q * (m / s));
+        vec2 g = q * (m / s);
+        float k1 = length(g);
         d = k1 > 0.0 ? (k0 - 1.0) * k0 * m / k1 : -m;
+        n = g;
     } else if (kind < 3.5) {
         // 円弧: 半径 s.x、太さの半分 s.y、+y を真ん中に角度の幅の半分の (sin, cos) が v_arc。端は丸い。
         vec2 q = vec2(abs(p.x), p.y);
-        d = (v_arc.y * q.x > v_arc.x * q.y ? length(q - v_arc * s.x) : abs(length(q) - s.x)) - s.y;
+        bool cap = v_arc.y * q.x > v_arc.x * q.y;
+        vec2 v = cap ? q - v_arc * s.x : q;
+        d = (cap ? length(v) : abs(length(q) - s.x)) - s.y;
+        n = vec2(sg.x, 1.0) * v;
     } else {
-        // 凸多角形: 外周の辺までの距離（外側が正）の最大。
+        // 凸多角形: 外周の辺までの距離（外側が正、画面のピクセル）の最大。
         d = max(max(max(p.x, p.y), max(s.x, s.y)), v_param.x);
+    }
+    float nl = length(n);
+    if (transformed > 0.5 && nl > 0.0) {
+        // 距離はローカル座標の単位。1 ピクセル動いたときに距離が変わる量で割って、画面のピクセルに直す。
+        // 図形ごとに変換は一定なので、この分岐は図形の中で揃い、微分を使える。
+        n /= nl;
+        d /= max(length(vec2(dot(n, dFdx(p)), dot(n, dFdy(p)))), 1e-6);
     }
     float a = clamp(0.5 - d, 0.0, 1.0);
     float t = clamp(radial > 0.5 ? length(v_param.zw) : v_param.z, 0.0, 1.0);
     vec4 c = mix(v_color, v_color2, t);
-    gl_FragColor = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a * a);
+    o_color = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a * a);
 }
 "#;
 
-const IMAGE_VERT: &str = r#"
-attribute vec2 a_pos;
-attribute vec2 a_uv;
-attribute vec2 a_local;
-attribute vec2 a_half;
-attribute vec4 a_color;
+const IMAGE_VERT: &str = r#"#version 300 es
+in vec2 a_pos;
+in vec2 a_uv;
+in vec2 a_local;
+in vec2 a_half;
+in vec4 a_color;
 uniform vec2 u_res;
-varying vec2 v_uv;
-varying vec2 v_local;
-varying vec2 v_half;
-varying vec4 v_color;
+out vec2 v_uv;
+out vec2 v_local;
+out vec2 v_half;
+out vec4 v_color;
 void main() {
     v_uv = a_uv;
     v_local = a_local;
@@ -415,29 +442,34 @@ void main() {
 }
 "#;
 
-const IMAGE_FRAG: &str = r#"
-#ifdef GL_FRAGMENT_PRECISION_HIGH
+const IMAGE_FRAG: &str = r#"#version 300 es
 precision highp float;
-#else
-precision mediump float;
-#endif
 uniform sampler2D u_tex;
-varying vec2 v_uv;
-varying vec2 v_local;
-varying vec2 v_half;
-varying vec4 v_color;
+in vec2 v_uv;
+in vec2 v_local;
+in vec2 v_half;
+in vec4 v_color;
+out vec4 o_color;
 void main() {
     // ミップマップの選択に微分を使うので、分岐の外で読む。
-    vec4 c = texture2D(u_tex, v_uv);
+    vec4 c = texture(u_tex, v_uv);
     float a = 1.0;
     if (v_half.x > 0.0) {
         // 回転した画像: 縁を箱の SDF でぼかす（回転した矩形と同じ）。
-        vec2 q = abs(v_local) - v_half;
+        // v_half.y が負なら、拡大縮小・回転を含む変換を掛けた画像（距離を画面のピクセルに直す）。
+        vec2 h = abs(v_half);
+        vec2 q = abs(v_local) - h;
         float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+        if (v_half.y < 0.0) {
+            vec2 sg = vec2(v_local.x < 0.0 ? -1.0 : 1.0, v_local.y < 0.0 ? -1.0 : 1.0);
+            vec2 n = sg * (max(q.x, q.y) > 0.0 ? max(q, 0.0) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0)));
+            n /= max(length(n), 1e-6);
+            d /= max(length(vec2(dot(n, dFdx(v_local)), dot(n, dFdy(v_local)))), 1e-6);
+        }
         a = clamp(0.5 - d, 0.0, 1.0);
     }
     // テクスチャーは色にアルファを掛けてあるので、色合いも掛けた形にして掛ける。
-    gl_FragColor = c * vec4(v_color.rgb * v_color.a, v_color.a) * a;
+    o_color = c * vec4(v_color.rgb * v_color.a, v_color.a) * a;
 }
 "#;
 
