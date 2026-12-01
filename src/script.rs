@@ -51,7 +51,6 @@ pub struct Segment {
 }
 
 /// スクリプトが 1 フレームで積んだ描画命令。`segments` の順に描く。
-#[derive(Default)]
 pub struct DrawList {
     pub clear: Option<[f32; 3]>,
     pub batch: Batch,
@@ -60,7 +59,24 @@ pub struct DrawList {
     blend: Blend,
 }
 
+/// フレームの始めの状態（`reset` の後と同じ）。今の色は白、混ぜ方は `Blend::Alpha`。
+impl Default for DrawList {
+    fn default() -> Self {
+        Self {
+            clear: None,
+            batch: Batch {
+                vertices: Vec::new(),
+                color: [255; 4],
+            },
+            images: Vec::new(),
+            segments: Vec::new(),
+            blend: Blend::Alpha,
+        }
+    }
+}
+
 impl DrawList {
+    /// フレームの始めの状態（`default` と同じ）に戻す。頂点の列の確保した領域は残す。
     fn reset(&mut self) {
         self.discard();
         self.clear = None;
@@ -595,7 +611,6 @@ impl Script {
         )?;
 
         lua.set_app_data(DrawList::default());
-        lua.app_data_mut::<DrawList>().unwrap().reset();
         lua.app_data_mut::<DrawList>()
             .unwrap()
             .restart_shapes(shapes.get());
@@ -791,6 +806,30 @@ mod tests {
             start,
             quads,
         }
+    }
+
+    /// 積んだ後に `reset` した DrawList と、`default` の DrawList の状態が同じ。
+    #[test]
+    fn reset_matches_default() {
+        let mut dl = DrawList {
+            clear: Some([0.1, 0.2, 0.3]),
+            batch: Batch {
+                vertices: vec![Vertex::default()],
+                color: [1, 2, 3, 4],
+            },
+            images: vec![ImageVertex::default()],
+            segments: vec![seg(Kind::Shapes, Blend::Add, 0, 1)],
+            blend: Blend::Add,
+        };
+        dl.reset();
+        let d = DrawList::default();
+        assert_eq!(d.batch.color, [255; 4]);
+        assert_eq!(dl.clear, d.clear);
+        assert_eq!(dl.batch.color, d.batch.color);
+        assert_eq!(dl.batch.vertices.len(), d.batch.vertices.len());
+        assert_eq!(dl.images.len(), d.images.len());
+        assert_eq!(dl.segments, d.segments);
+        assert_eq!(dl.blend, d.blend);
     }
 
     /// 画像 "a"（30×40）と "b"（100×50）を指定した壁紙。
