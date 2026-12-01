@@ -6,8 +6,12 @@
 //! - zip ファイル: 直下の入口を探し、なければ、直下がディレクトリ 1 つだけのときその中を探す。
 //!   zip の中のファイルは `<zip のパス>/<zip の中のパス>` というパスで表し、zip の外は読まない。
 //!   展開するのは読んだファイルだけで、その合計に上限（`ZIP_EXTRACT_LIMIT`）を置く
+//!
+//! 壁紙 1 つの読み込み（`begin_load` から次の `begin_load` か `reload` まで）で数える量（#121）:
+//!
+//! - zip から展開した量。同じファイルも読むたびに数える
+//! - デコードした画像の画素（RGBA のバイト数）。ファイルの種類によらず、上限（`DECODE_LIMIT`）を置く
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,6 +23,11 @@ pub const ENTRY_NAMES: [&str; 3] = ["main.glsl", "main.frag", "main.lua"];
 /// zip から展開するファイルの、展開した後のサイズの合計の上限。
 pub const ZIP_EXTRACT_LIMIT: u64 = 256 * 1024 * 1024;
 
+/// 壁紙 1 つでデコードする画像の、RGBA のバイト数の合計の上限（#121）。16384×16384 の画像 1 枚分。
+pub const DECODE_LIMIT: u64 = 1024 * 1024 * 1024;
+
+const MIB: u64 = 1024 * 1024;
+
 pub struct Source {
     /// kagegami に渡したパス。
     arg: PathBuf,
@@ -26,13 +35,15 @@ pub struct Source {
     entry: PathBuf,
     /// zip ファイルを渡したときだけ Some。
     zip: Option<Zip>,
+    /// この読み込みでデコードした画像の、RGBA のバイト数の合計。
+    decoded: Mutex<u64>,
 }
 
 struct Zip {
     /// 読み直すたびに読む。読めなければそのエラー。
     archive: Result<Archive, String>,
-    /// この読み直しで展開したファイルと、その展開した後のサイズ。出力ごとに読んでも 1 回と数える。
-    extracted: Mutex<HashMap<String, u64>>,
+    /// この読み込みで展開した量の合計。同じファイルも読むたびに数える。
+    extracted: Mutex<u64>,
 }
 
 impl Zip {
@@ -40,7 +51,7 @@ impl Zip {
         let archive = Archive::open(path).map_err(|e| format!("{}: {e}", path.display()));
         Self {
             archive,
-            extracted: Mutex::new(HashMap::new()),
+            extracted: Mutex::new(0),
         }
     }
 }
@@ -131,6 +142,7 @@ impl Source {
                 arg: arg.to_path_buf(),
                 entry,
                 zip: None,
+                decoded: Mutex::new(0),
             });
         }
         if is_zip_path(arg) {
@@ -141,6 +153,7 @@ impl Source {
                 arg: arg.to_path_buf(),
                 entry: arg.join(name),
                 zip: Some(zip),
+                decoded: Mutex::new(0),
             });
         }
         check_readable(arg)?;
@@ -148,6 +161,7 @@ impl Source {
             arg: arg.to_path_buf(),
             entry: arg.to_path_buf(),
             zip: None,
+            decoded: Mutex::new(0),
         })
     }
 
@@ -158,6 +172,7 @@ impl Source {
             arg: PathBuf::new(),
             entry: PathBuf::new(),
             zip: None,
+            decoded: Mutex::new(0),
         }
     }
 
@@ -171,11 +186,40 @@ impl Source {
         crate::shader::is_shader_path(&self.entry)
     }
 
-    /// 読み直しを始める。zip ファイルは読み直す（入口の場所は起動時のまま）。
+    /// 読み直しを始める。zip ファイルは読み直す（入口の場所は起動時のまま）。数えた量は 0 に戻す。
     pub fn reload(&mut self) {
         if self.zip.is_some() {
             self.zip = Some(Zip::read(&self.arg));
         }
+        self.begin_load();
+    }
+
+    /// 出力 1 つに壁紙を読み込み始める。展開した量とデコードした画素の数を 0 に戻す。
+    /// 出力を後から足したときも入口のファイルを読み直すので、読み直しの間に数が増え続けないようにする。
+    /// 画像は読み直し 1 回につき 1 回だけ読む（`app.rs` の `AssetCache`）ので、数えるのは 1 回のまま。
+    pub fn begin_load(&self) {
+        *lock(&self.decoded) = 0;
+        if let Some(zip) = &self.zip {
+            *lock(&zip.extracted) = 0;
+        }
+    }
+
+    /// `width`×`height` の画像をデコードする前に、デコードした画素の合計に数える。
+    /// 上限を超えるならエラーにし、数えない。
+    pub fn reserve_pixels(&self, width: u32, height: u32) -> Result<(), String> {
+        let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+        let mut decoded = lock(&self.decoded);
+        let total = decoded.saturating_add(bytes);
+        if total > DECODE_LIMIT {
+            return Err(format!(
+                "the wallpaper's images are {} MiB when decoded (max {} MiB). \
+                 Use fewer or smaller images",
+                total.div_ceil(MIB),
+                DECODE_LIMIT / MIB
+            ));
+        }
+        *decoded = total;
+        Ok(())
     }
 
     /// 入口のファイルを読むときに見張るファイル（zip ファイルを渡したときは zip ファイル）。
@@ -216,20 +260,18 @@ impl Source {
             .filter(|e| !e.name.ends_with('/'))
             .ok_or_else(|| fail("not found in the zip file".into()))?;
         {
-            let mut extracted = zip.extracted.lock().unwrap_or_else(|e| e.into_inner());
-            if !extracted.contains_key(&name) {
-                let total = extracted.values().sum::<u64>() + entry.size;
-                if total > ZIP_EXTRACT_LIMIT {
-                    return Err(format!(
-                        "{}: the wallpaper's files are {} MiB when extracted (max {} MiB, at {name}). \
-                         Extract the zip and pass the directory instead",
-                        self.arg.display(),
-                        total.div_ceil(1024 * 1024),
-                        ZIP_EXTRACT_LIMIT / (1024 * 1024)
-                    ));
-                }
-                extracted.insert(name, entry.size);
+            let mut extracted = lock(&zip.extracted);
+            let total = *extracted + entry.size;
+            if total > ZIP_EXTRACT_LIMIT {
+                return Err(format!(
+                    "{}: the wallpaper's files are {} MiB when extracted (max {} MiB, at {name}). \
+                     Extract the zip and pass the directory instead",
+                    self.arg.display(),
+                    total.div_ceil(MIB),
+                    ZIP_EXTRACT_LIMIT / MIB
+                ));
             }
+            *extracted = total;
         }
         archive.extract(entry).map_err(fail)
     }
@@ -256,6 +298,10 @@ impl Source {
         }
         (!parts.is_empty()).then(|| parts.join("/"))
     }
+}
+
+fn lock(m: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 起動時に壁紙のファイルを読めるか確かめる（#37）。
@@ -469,6 +515,32 @@ pub mod tests {
             e.contains("w.zip: the wallpaper's files are 301 MiB when extracted (max 256 MiB, at b.png). Extract the zip and pass the directory instead"),
             "{e}"
         );
+        // 出力 1 つの読み込みを始めると、0 から数える。
+        s.begin_load();
+        assert!(
+            s.read(&p("b.png"))
+                .unwrap_err()
+                .contains("size does not match")
+        );
+        assert!(s.read(&p("a.png")).unwrap_err().contains("max 256 MiB"));
+    }
+
+    #[test]
+    fn decoded_pixels_are_counted_until_the_next_load() {
+        let d = Dir::new("pixels");
+        let mut s = Source::open(&d.write("main.lua", b"")).unwrap();
+        // 16384×16384 の RGBA は 1 GiB で、上限ちょうど。
+        s.reserve_pixels(16384, 16384).unwrap();
+        let e = s.reserve_pixels(1, 1).unwrap_err();
+        assert_eq!(
+            e,
+            "the wallpaper's images are 1025 MiB when decoded (max 1024 MiB). Use fewer or smaller images"
+        );
+        s.begin_load();
+        s.reserve_pixels(16384, 16384).unwrap();
+        s.reload();
+        s.reserve_pixels(16384, 16384).unwrap();
+        assert!(s.reserve_pixels(u32::MAX, u32::MAX).is_err());
     }
 
     #[test]

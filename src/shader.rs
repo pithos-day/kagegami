@@ -948,6 +948,17 @@ void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel1, vec3(p, 1.0)); }
             e.ends_with("bad.png: a cubemap must be an equirectangular image with a 2:1 aspect ratio (got 256x100)"),
             "{e}"
         );
+
+        // GLSL の壁紙の画像も、Lua と同じ上限に数える（#121）。
+        let source = Source::open(&dir.join("main.glsl")).unwrap();
+        source.reserve_pixels(16384, 16384).unwrap();
+        let files = ShaderFiles::read(&source, source.entry(), &mut vec![]).unwrap();
+        let e = match ShaderImages::load(&gl, &source, &files) {
+            Ok(_) => panic!("the image was loaded over the limit"),
+            Err(e) => e,
+        };
+        assert!(e.contains("main.glsl:1: "), "{e}");
+        assert!(e.contains("when decoded (max 1024 MiB)"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
