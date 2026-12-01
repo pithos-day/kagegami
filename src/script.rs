@@ -50,6 +50,51 @@ pub struct Segment {
     pub quads: usize,
 }
 
+/// 図形の頂点の列（`batch.vertices`）を縮める条件（#108）。図形の多いフレームの後に、一時的に増えた
+/// 領域を戻す。値は #138 で測って決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShrinkPolicy {
+    /// capacity（頂点数）がこれ以下なら縮めない。縮めるのもこの大きさまで。
+    min_capacity: usize,
+    /// capacity が、使った頂点の最大（に `PRELUDE_CAP` を足したもの）のこの倍数を超えたら、縮める候補にする。
+    ratio: usize,
+    /// 縮める候補の状態がこれだけ続いたら縮める。
+    after: Duration,
+}
+
+impl Default for ShrinkPolicy {
+    fn default() -> Self {
+        let policy = Self {
+            min_capacity: 10_000 * 4,
+            ratio: 4,
+            after: Duration::from_secs(5),
+        };
+        #[cfg(feature = "gpu-bench")]
+        let policy = policy.with_env();
+        policy
+    }
+}
+
+#[cfg(feature = "gpu-bench")]
+impl ShrinkPolicy {
+    /// 計測用（#138）: `KAGEGAMI_SHRINK_MIN_SHAPES`（下限、図形の数）と `KAGEGAMI_SHRINK_RATIO`（倍率）で
+    /// 値を変える。
+    fn with_env(mut self) -> Self {
+        let var = |name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        if let Some(n) = var("KAGEGAMI_SHRINK_MIN_SHAPES") {
+            self.min_capacity = n * 4;
+        }
+        if let Some(r) = var("KAGEGAMI_SHRINK_RATIO") {
+            self.ratio = r.max(1);
+        }
+        self
+    }
+}
+
 /// スクリプトが 1 フレームで積んだ描画命令。`segments` の順に描く。
 pub struct DrawList {
     pub clear: Option<[f32; 3]>,
@@ -57,6 +102,14 @@ pub struct DrawList {
     pub images: Vec<ImageVertex>,
     pub segments: Vec<Segment>,
     blend: Blend,
+    /// このフレームで `batch.vertices` に入れた頂点の最大。`clear()` で捨てた分も数える。
+    frame_peak: usize,
+    shrink: ShrinkPolicy,
+    /// 縮める候補になったフレームの始めの時刻と、それから使った頂点の最大（`PRELUDE_CAP` を足したもの）。
+    idle: Option<(Instant, usize)>,
+    /// 計測用（#138）: 前のフレームの始めの capacity。増えたら出力する。
+    #[cfg(feature = "gpu-bench")]
+    logged_capacity: usize,
 }
 
 /// フレームの始めの状態（`reset` の後と同じ）。今の色は白、混ぜ方は `Blend::Alpha`。
@@ -71,21 +124,68 @@ impl Default for DrawList {
             images: Vec::new(),
             segments: Vec::new(),
             blend: Blend::Alpha,
+            frame_peak: 0,
+            shrink: ShrinkPolicy::default(),
+            idle: None,
+            #[cfg(feature = "gpu-bench")]
+            logged_capacity: 0,
         }
     }
 }
 
 impl DrawList {
-    /// フレームの始めの状態（`default` と同じ）に戻す。頂点の列の確保した領域は残す。
-    fn reset(&mut self) {
+    /// フレームの始めの状態（`default` と同じ）に戻す。図形の頂点の列は、`now` で縮める条件
+    /// （`ShrinkPolicy`）を満たしたときだけ縮め、それ以外は確保した領域を残す。
+    ///
+    /// 縮めると、prelude が持つ書き込み先（`ShapeCursor` の `buf`）は解放済みの領域を指すので、
+    /// Lua を動かす前に必ず `restart_shapes` を呼ぶ（`Script::frame`）。
+    fn reset(&mut self, now: Instant) {
         self.discard();
+        let peak = std::mem::take(&mut self.frame_peak);
+        self.maybe_shrink(peak, now);
         self.clear = None;
         self.batch.color = [255; 4];
         self.blend = Blend::Alpha;
     }
 
+    /// 前のフレームで使った頂点の最大 `peak` を見て、`batch.vertices` を縮める（#108）。capacity が
+    /// `peak + PRELUDE_CAP` の `ratio` 倍を超え、かつ `min_capacity` より大きい状態が `after` 続いたら、
+    /// その間の最大（`min_capacity` 以上）に合わせて縮める。
+    fn maybe_shrink(&mut self, peak: usize, now: Instant) {
+        let p = self.shrink;
+        let v = &mut self.batch.vertices;
+        let cap = v.capacity();
+        #[cfg(feature = "gpu-bench")]
+        {
+            if cap > self.logged_capacity {
+                crate::stderr::elog!("grow: vertices capacity {} -> {cap}", self.logged_capacity);
+            }
+            self.logged_capacity = cap;
+        }
+        let needed = peak + PRELUDE_CAP;
+        if cap <= p.min_capacity || cap <= needed.saturating_mul(p.ratio) {
+            self.idle = None;
+            return;
+        }
+        let (since, max) = self.idle.get_or_insert((now, needed));
+        *max = (*max).max(needed);
+        if now.saturating_duration_since(*since) < p.after {
+            return;
+        }
+        let target = (*max).max(p.min_capacity);
+        self.idle = None;
+        debug_assert!(v.is_empty());
+        v.shrink_to(target);
+        #[cfg(feature = "gpu-bench")]
+        {
+            crate::stderr::elog!("shrink: vertices capacity {cap} -> {}", v.capacity());
+            self.logged_capacity = v.capacity();
+        }
+    }
+
     /// 積んだ図形と画像を捨てる（`clear`）。
     fn discard(&mut self) {
+        self.frame_peak = self.frame_peak.max(self.batch.vertices.len());
         self.batch.vertices.clear();
         self.images.clear();
         self.segments.clear();
@@ -780,7 +880,8 @@ impl Script {
             .set_app_data(Deadline(Instant::now() + FRAME_BUDGET));
         {
             let mut dl = self.lua.app_data_mut::<DrawList>().unwrap();
-            dl.reset();
+            dl.reset(Instant::now());
+            // reset で縮めたときは、buf が解放済みの領域を指すので、Lua を動かす前に場所を取り直す。
             dl.restart_shapes(self.shapes.get());
         }
         self.begin.call::<()>(()).map_err(|e| e.to_string())?;
@@ -820,8 +921,9 @@ mod tests {
             images: vec![ImageVertex::default()],
             segments: vec![seg(Kind::Shapes, Blend::Add, 0, 1)],
             blend: Blend::Add,
+            ..DrawList::default()
         };
-        dl.reset();
+        dl.reset(Instant::now());
         let d = DrawList::default();
         assert_eq!(d.batch.color, [255; 4]);
         assert_eq!(dl.clear, d.clear);
@@ -830,6 +932,125 @@ mod tests {
         assert_eq!(dl.images.len(), d.images.len());
         assert_eq!(dl.segments, d.segments);
         assert_eq!(dl.blend, d.blend);
+    }
+
+    /// 縮める条件の試験用: 下限 1000 頂点、倍率 4、5 秒。
+    fn shrink_list(capacity: usize) -> DrawList {
+        let mut dl = DrawList {
+            shrink: ShrinkPolicy {
+                min_capacity: 1000,
+                ratio: 4,
+                after: Duration::from_secs(5),
+            },
+            ..DrawList::default()
+        };
+        dl.batch.vertices.reserve_exact(capacity);
+        dl
+    }
+
+    /// `n` 個の頂点を積んだフレームを、`t` 秒の時刻で終えて次のフレームを始める。
+    fn shrink_frame(dl: &mut DrawList, t0: Instant, t: f64, n: usize) {
+        dl.batch.vertices.resize(n, Vertex::default());
+        dl.reset(t0 + Duration::from_secs_f64(t));
+    }
+
+    /// 使った量に比べて大きい capacity は、その状態が 5 秒続いたときに、その間の最大に合わせて縮める
+    /// （#108）。5 秒未満では縮めない。
+    #[test]
+    fn shrinks_after_five_idle_seconds() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(1_000_000);
+        for i in 0..50 {
+            let n = if i == 10 { 2000 } else { 400 };
+            shrink_frame(&mut dl, t0, i as f64 * 0.1, n);
+            assert!(dl.batch.vertices.capacity() >= 1_000_000, "frame {i}");
+        }
+        // 最初の候補（0 秒）から 5 秒たったフレームで縮める。
+        shrink_frame(&mut dl, t0, 5.0, 400);
+        let cap = dl.batch.vertices.capacity();
+        assert!(
+            (2000 + PRELUDE_CAP..1_000_000).contains(&cap),
+            "capacity {cap}"
+        );
+        assert!(dl.batch.vertices.is_empty());
+    }
+
+    /// 図形の多いフレームが 5 秒より短い間隔で来るなら縮めない。
+    #[test]
+    fn keeps_capacity_while_heavy_frames_recur() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(1_000_000);
+        for i in 0..200 {
+            let n = if i % 40 == 0 { 300_000 } else { 400 };
+            shrink_frame(&mut dl, t0, i as f64 * 0.1, n);
+            assert!(dl.batch.vertices.capacity() >= 1_000_000, "frame {i}");
+        }
+    }
+
+    /// 使った量の 4 倍以下の capacity と、下限以下の capacity は縮めない。
+    #[test]
+    fn keeps_capacity_within_ratio_or_below_minimum() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(4 * (100_000 + PRELUDE_CAP));
+        let cap = dl.batch.vertices.capacity();
+        for i in 0..100 {
+            shrink_frame(&mut dl, t0, i as f64, 100_000);
+        }
+        assert_eq!(dl.batch.vertices.capacity(), cap);
+
+        let mut dl = shrink_list(1000);
+        let cap = dl.batch.vertices.capacity();
+        for i in 0..100 {
+            shrink_frame(&mut dl, t0, i as f64, 0);
+        }
+        assert_eq!(dl.batch.vertices.capacity(), cap);
+    }
+
+    /// 壁紙の `clear()` で捨てた頂点も、そのフレームで使った量に数える。
+    #[test]
+    fn counts_vertices_discarded_by_clear() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(1_000_000);
+        for i in 0..100 {
+            dl.batch.vertices.resize(300_000, Vertex::default());
+            dl.discard();
+            shrink_frame(&mut dl, t0, i as f64, 400);
+            assert!(dl.batch.vertices.capacity() >= 1_000_000, "frame {i}");
+        }
+    }
+
+    /// 縮めた後のフレームでも、図形が列に正しく入る（prelude の書き込み先を取り直す。#108、#118）。
+    #[test]
+    fn draws_correctly_after_shrinking() {
+        let s = run("big = true
+             function draw()
+               if big then for i = 1, 100000 do rect(i, 2, 3, 4) end end
+               for i = 1, 10 do circle(777, 888, 5) end
+             end")
+        .unwrap();
+        s.lua().app_data_mut::<DrawList>().unwrap().shrink = ShrinkPolicy {
+            min_capacity: 1000,
+            ratio: 4,
+            after: Duration::ZERO,
+        };
+        let quads = |s: &Script| s.frame(0.0).unwrap().batch.quads();
+        assert_eq!(quads(&s), 100_010);
+        let big_cap = s.frame(0.0).unwrap().batch.vertices.capacity();
+        s.lua().globals().set("big", false).unwrap();
+        assert_eq!(quads(&s), 10);
+        let dl = s.frame(0.0).unwrap();
+        assert!(dl.batch.vertices.capacity() < big_cap / 4);
+        let first = dl.batch.vertices[0];
+        drop(dl);
+        let reference = run("function draw() circle(777, 888, 5) end").unwrap();
+        assert_eq!(first, reference.frame(0.0).unwrap().batch.vertices[0]);
+        s.lua().globals().set("big", true).unwrap();
+        let dl = s.frame(0.0).unwrap();
+        assert_eq!(dl.batch.quads(), 100_010);
+        assert_eq!(
+            dl.segments,
+            vec![seg(Kind::Shapes, Blend::Alpha, 0, 100_010)]
+        );
     }
 
     /// 画像 "a"（30×40）と "b"（100×50）を指定した壁紙。
