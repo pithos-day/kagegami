@@ -212,13 +212,18 @@ fn degenerate_gradients_paint_the_end_color() {
 
 #[test]
 fn polygons_count_toward_the_shape_limit() {
-    // 1000 角形は 998 個と数える。1003 回で 100 万を超える。
-    let s = run(&format!(
-        "function draw() {} end",
-        regular(1000, "for i = 1, 1003 do polygon(unpack(t)) end")
-    ))
-    .unwrap();
-    let e = s.frame(0.0).err().unwrap();
+    // 円で上限の手前まで埋めてから、8 角形（6 個と数える）を描く。ちょうど上限なら描け、1 つ超えるとエラー。
+    let octagon = "polygon(0, 0, 5, -2, 10, 0, 12, 5, 10, 10, 5, 12, 0, 10, -2, 5)";
+    let draw = |circles: usize| {
+        run(&format!(
+            "function draw() for i = 1, {circles} do circle(0, 0, 1) end {octagon} end"
+        ))
+        .unwrap()
+        .frame(0.0)
+        .map(|dl| dl.quads())
+    };
+    assert_eq!(draw(MAX_FRAME_QUADS - 6), Ok(MAX_FRAME_QUADS));
+    let e = draw(MAX_FRAME_QUADS - 5).err().unwrap();
     assert!(e.contains("too many shapes"), "{e}");
 }
 
