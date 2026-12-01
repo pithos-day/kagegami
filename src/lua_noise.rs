@@ -1,4 +1,5 @@
 //! Lua の壁紙の `noise`（#86）。LÖVE の `love.math.noise` と同じ値を返す。
+//! 計算する場所（Lua・mlua の関数・ffi）は、計測して ffi に決めた（#91）。
 //!
 //! 1・2 次元は simplex ノイズ、3・4 次元は Perlin ノイズで、値は 0〜1。
 //! Stefan Gustavson の Noise1234・SimplexNoise1234（public domain）を、LÖVE が倍精度にした版から移した。
@@ -36,11 +37,21 @@ fn perm(i: i32) -> i32 {
     i32::from(PERM[i as usize])
 }
 
-/// 元の C の `FASTFLOOR`。`(int)x` で切り捨てるので、0 と負の整数では 1 小さくなる（値は連続のまま）。
+/// 元の C の `FASTFLOOR`（`(int)x` で切り捨てる）。0 と負の整数では 1 小さくなる（値は連続のまま）。
+/// C と違い、整数にせず浮動小数点数のまま返すので、座標が大きくてもあふれない。
 #[inline(always)]
-fn fastfloor(x: f64) -> i32 {
-    let i = x as i32;
-    if x > 0.0 { i } else { i.wrapping_sub(1) }
+fn fastfloor(x: f64) -> f64 {
+    if x > 0.0 { x.floor() } else { x.ceil() - 1.0 }
+}
+
+/// 格子の番号を 0〜255 に折り返す（C の `& 0xff`）。2³¹ 以上でも 256 で割った余りにする。
+#[inline(always)]
+fn wrap(f: f64) -> i32 {
+    if f.abs() < 2_147_483_648.0 {
+        (f as i32) & 0xff
+    } else {
+        f.rem_euclid(256.0) as i32 & 0xff
+    }
 }
 
 #[inline(always)]
@@ -136,15 +147,14 @@ fn grad4(hash: i32, x: f64, y: f64, z: f64, t: f64) -> f64 {
 /// 1 次元の simplex ノイズ（-1〜1）。
 pub fn simplex1(x: f64) -> f64 {
     let i0 = fastfloor(x);
-    let i1 = i0.wrapping_add(1);
-    let x0 = x - f64::from(i0);
+    let x0 = x - i0;
     let x1 = x0 - 1.0;
     let mut t0 = 1.0 - x0 * x0;
     t0 *= t0;
-    let n0 = t0 * t0 * grad1(perm(i0 & 0xff), x0);
+    let n0 = t0 * t0 * grad1(perm(wrap(i0)), x0);
     let mut t1 = 1.0 - x1 * x1;
     t1 *= t1;
-    let n1 = t1 * t1 * grad1(perm(i1 & 0xff), x1);
+    let n1 = t1 * t1 * grad1(perm(wrap(i0 + 1.0)), x1);
     0.395 * (n0 + n1)
 }
 
@@ -155,16 +165,16 @@ pub fn simplex2(x: f64, y: f64) -> f64 {
     let s = (x + y) * F2;
     let i = fastfloor(x + s);
     let j = fastfloor(y + s);
-    let t = f64::from(i.wrapping_add(j)) * G2;
-    let x0 = x - (f64::from(i) - t);
-    let y0 = y - (f64::from(j) - t);
+    let t = (i + j) * G2;
+    let x0 = x - (i - t);
+    let y0 = y - (j - t);
     let (i1, j1) = if x0 > y0 { (1, 0) } else { (0, 1) };
     let x1 = x0 - f64::from(i1) + G2;
     let y1 = y0 - f64::from(j1) + G2;
     let x2 = x0 - 1.0 + 2.0 * G2;
     let y2 = y0 - 1.0 + 2.0 * G2;
-    let ii = i & 0xff;
-    let jj = j & 0xff;
+    let ii = wrap(i);
+    let jj = wrap(j);
     let corner = |t: f64, hash: i32, x: f64, y: f64| {
         if t < 0.0 {
             0.0
@@ -187,12 +197,12 @@ pub fn simplex2(x: f64, y: f64) -> f64 {
 /// 3 次元の Perlin ノイズ（-1〜1）。
 pub fn perlin3(x: f64, y: f64, z: f64) -> f64 {
     let (ix0, iy0, iz0) = (fastfloor(x), fastfloor(y), fastfloor(z));
-    let (fx0, fy0, fz0) = (x - f64::from(ix0), y - f64::from(iy0), z - f64::from(iz0));
+    let (fx0, fy0, fz0) = (x - ix0, y - iy0, z - iz0);
     let (fx1, fy1, fz1) = (fx0 - 1.0, fy0 - 1.0, fz0 - 1.0);
-    let ix1 = ix0.wrapping_add(1) & 0xff;
-    let iy1 = iy0.wrapping_add(1) & 0xff;
-    let iz1 = iz0.wrapping_add(1) & 0xff;
-    let (ix0, iy0, iz0) = (ix0 & 0xff, iy0 & 0xff, iz0 & 0xff);
+    let ix1 = wrap(ix0 + 1.0);
+    let iy1 = wrap(iy0 + 1.0);
+    let iz1 = wrap(iz0 + 1.0);
+    let (ix0, iy0, iz0) = (wrap(ix0), wrap(iy0), wrap(iz0));
     let r = fade(fz0);
     let t = fade(fy0);
     let s = fade(fx0);
@@ -225,18 +235,13 @@ pub fn perlin3(x: f64, y: f64, z: f64) -> f64 {
 /// 4 次元の Perlin ノイズ（-1〜1）。
 pub fn perlin4(x: f64, y: f64, z: f64, w: f64) -> f64 {
     let (ix0, iy0, iz0, iw0) = (fastfloor(x), fastfloor(y), fastfloor(z), fastfloor(w));
-    let (fx0, fy0, fz0, fw0) = (
-        x - f64::from(ix0),
-        y - f64::from(iy0),
-        z - f64::from(iz0),
-        w - f64::from(iw0),
-    );
+    let (fx0, fy0, fz0, fw0) = (x - ix0, y - iy0, z - iz0, w - iw0);
     let (fx1, fy1, fz1, fw1) = (fx0 - 1.0, fy0 - 1.0, fz0 - 1.0, fw0 - 1.0);
-    let ix1 = ix0.wrapping_add(1) & 0xff;
-    let iy1 = iy0.wrapping_add(1) & 0xff;
-    let iz1 = iz0.wrapping_add(1) & 0xff;
-    let iw1 = iw0.wrapping_add(1) & 0xff;
-    let (ix0, iy0, iz0, iw0) = (ix0 & 0xff, iy0 & 0xff, iz0 & 0xff, iw0 & 0xff);
+    let ix1 = wrap(ix0 + 1.0);
+    let iy1 = wrap(iy0 + 1.0);
+    let iz1 = wrap(iz0 + 1.0);
+    let iw1 = wrap(iw0 + 1.0);
+    let (ix0, iy0, iz0, iw0) = (wrap(ix0), wrap(iy0), wrap(iz0), wrap(iw0));
     let q = fade(fw0);
     let r = fade(fz0);
     let t = fade(fy0);
@@ -255,7 +260,8 @@ pub fn perlin4(x: f64, y: f64, z: f64, w: f64) -> f64 {
     0.87 * lerp(s, n0, n1)
 }
 
-/// `love.math.noise` と同じ: 引数の数で次元を選び、0〜1 にする。
+/// `love.math.noise` と同じ: 引数の数で次元を選び、0〜1 にする（テスト用）。
+#[cfg(test)]
 pub fn noise(args: &[f64]) -> Option<f64> {
     let n = match *args {
         [x] => simplex1(x),
@@ -267,18 +273,37 @@ pub fn noise(args: &[f64]) -> Option<f64> {
     Some(n * 0.5 + 0.5)
 }
 
-/// ffi から呼ぶ版（#86 の計測用）。値は 0〜1。
-pub extern "C" fn noise1_c(x: f64) -> f64 {
+// 壁紙の `noise` が ffi で呼ぶ関数。値は 0〜1。
+extern "C" fn noise1_c(x: f64) -> f64 {
     simplex1(x) * 0.5 + 0.5
 }
-pub extern "C" fn noise2_c(x: f64, y: f64) -> f64 {
+extern "C" fn noise2_c(x: f64, y: f64) -> f64 {
     simplex2(x, y) * 0.5 + 0.5
 }
-pub extern "C" fn noise3_c(x: f64, y: f64, z: f64) -> f64 {
+extern "C" fn noise3_c(x: f64, y: f64, z: f64) -> f64 {
     perlin3(x, y, z) * 0.5 + 0.5
 }
-pub extern "C" fn noise4_c(x: f64, y: f64, z: f64, w: f64) -> f64 {
+extern "C" fn noise4_c(x: f64, y: f64, z: f64, w: f64) -> f64 {
     perlin4(x, y, z, w) * 0.5 + 0.5
+}
+
+/// 壁紙の `noise` 関数を作る（`src/lua_noise.lua`）。`ffi` はその関数の内側にだけ持たせる。
+pub fn lua_function(lua: &mlua::Lua, ffi: mlua::Table) -> mlua::Result<mlua::Function> {
+    let g = lua.globals();
+    let ptr = |p: *const ()| mlua::LightUserData(p as *mut std::ffi::c_void);
+    lua.load(include_str!("lua_noise.lua"))
+        .set_name("=kagegami")
+        .set_environment(lua.create_table()?)
+        .call((
+            ffi,
+            ptr(noise1_c as *const ()),
+            ptr(noise2_c as *const ()),
+            ptr(noise3_c as *const ()),
+            ptr(noise4_c as *const ()),
+            g.get::<mlua::Function>("error")?,
+            g.get::<mlua::Function>("type")?,
+            g.get::<mlua::Function>("select")?,
+        ))
 }
 
 #[cfg(test)]
@@ -396,5 +421,102 @@ pub mod tests {
         }
         assert_eq!(noise(&[]), None);
         assert_eq!(noise(&[0.0; 5]), None);
+    }
+
+    fn script() -> crate::script::Script {
+        crate::script::Script::from_source("", "t", "T-1", 1, (800, 600)).unwrap()
+    }
+
+    fn lua_error(src: &str) -> String {
+        script()
+            .lua()
+            .load(src)
+            .set_name("=wallpaper")
+            .exec()
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn lua_noise_matches_love() {
+        let s = script();
+        let f: mlua::Function = s.lua().globals().get("noise").unwrap();
+        for (p, want) in LOVE_VALUES {
+            for d in 1..=4 {
+                let got: f64 = f
+                    .call(mlua::Variadic::from_iter(p[..d].iter().copied()))
+                    .unwrap();
+                assert!(
+                    (got - want[d - 1]).abs() < 1e-12,
+                    "{d}D {p:?}: {got} != {}",
+                    want[d - 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_coordinates_stay_in_zero_to_one() {
+        for x in [2_147_483_648.0, 3e9, -3e9, 1e15, -1e15, 1e300, -1e300] {
+            for d in 1..=4 {
+                let n = noise(&vec![x; d]).unwrap();
+                assert!((0.0..=1.0).contains(&n), "{d}D {x:e}: {n}");
+            }
+        }
+        // 2³¹ 未満では、格子の番号の折り返しは C の `& 0xff` と同じ。
+        for f in [
+            -2_147_483_648.0,
+            -257.0,
+            -1.0,
+            0.0,
+            255.0,
+            256.0,
+            2_147_483_647.0,
+        ] {
+            assert_eq!(wrap(f), (f as i32) & 0xff, "{f}");
+        }
+        assert_eq!(wrap(3e9), (3e9_f64 % 256.0) as i32);
+        assert_eq!(wrap(-3e9), (-3e9_f64).rem_euclid(256.0) as i32);
+    }
+
+    #[test]
+    fn lua_noise_checks_arguments() {
+        let s = script();
+        let ok = r#"
+            assert(type(noise(0.5)) == "number")
+            assert(noise(0.5, 0.25, nil) == noise(0.5, 0.25))
+            assert(noise(1, 2, 3, 4, nil, nil) == noise(1, 2, 3, 4))
+        "#;
+        s.lua().load(ok).exec().unwrap();
+        for (src, want) in [
+            ("noise()", "noise: number expected, got nil"),
+            ("noise(nil, 1)", "noise: number expected, got nil"),
+            ("noise(1, nil, 3)", "noise: number expected, got nil"),
+            ("noise(\"1\")", "noise: number expected, got string"),
+            ("noise(1, 2, 3, {})", "noise: number expected, got table"),
+            ("noise(1, 2, 3, 4, 5)", "noise: too many arguments (max 4)"),
+            (
+                "noise(1, 2, 3, 4, nil, 6)",
+                "noise: too many arguments (max 4)",
+            ),
+        ] {
+            // エラーは、呼んだ側（壁紙の 1 行目）を指す。
+            let e = lua_error(src);
+            assert!(e.contains(&format!("wallpaper:1: {want}")), "{src}: {e}");
+        }
+    }
+
+    #[test]
+    fn lua_noise_hides_ffi() {
+        let s = script();
+        let check = r#"
+            assert(ffi == nil)
+            local ok = pcall(function() return getfenv(noise) end)
+            assert(not ok)
+            -- 引数の数を変えて呼んでも、数だけを返す。
+            local a, b = noise(1.5, 2.5)
+            assert(type(a) == "number" and b == nil)
+        "#;
+        s.lua().load(check).exec().unwrap();
     }
 }

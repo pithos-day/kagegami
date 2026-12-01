@@ -477,6 +477,10 @@ impl Script {
         lua.app_data_mut::<DrawList>().unwrap().reset();
 
         let (begin, finish) = install_prelude(&lua, buf_ptr, image_buf_ptr, &images)?;
+        g.set(
+            "noise",
+            crate::lua_noise::lua_function(&lua, g.get("ffi")?)?,
+        )?;
         for name in REMOVED_GLOBALS {
             g.raw_set(*name, mlua::Nil)?;
         }
@@ -598,7 +602,7 @@ impl Script {
         &self.images
     }
 
-    /// 計測用（#86）: Lua の状態。
+    /// 計測用（#86、`noise_bench`）: Lua の状態。
     #[cfg(test)]
     pub(crate) fn lua(&self) -> &Lua {
         &self.lua

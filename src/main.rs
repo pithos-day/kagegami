@@ -13,7 +13,6 @@ mod gpu_usage;
 mod image;
 mod keyboard;
 mod lua_images;
-#[allow(dead_code)] // #86 の計測の間だけ（壁紙からはまだ呼ばない）
 mod lua_noise;
 mod multipass;
 mod noise;

@@ -1,83 +1,18 @@
-//! #86 の計測: `noise` を Lua（案 B）・mlua の関数（案 C-1）・ffi で呼ぶ Rust の関数（案 C-2）で計算して、
-//! 時間を比べる。実際の `Script`（JIT が有効、時間切れのフックあり）の `update` の中で呼ぶ。
+//! #86 の計測: 壁紙の `noise` を呼ぶ時間を測る（計測記録は #91）。
+//! 実際の `Script`（JIT が有効、時間切れのフックあり）の `update` の中で呼ぶ。
+//! 計算する場所を比べたときの Lua 版（案 B）・mlua 版（案 C-1）は、10b980a にある。
 //!
 //! `cargo test --release noise_bench -- --ignored --nocapture --test-threads=1`
 
 use std::time::Instant;
 
-use mlua::{Function, Lua, StdLib};
+use mlua::StdLib;
 
-use crate::lua_noise::{self, noise1_c, noise2_c, noise3_c, noise4_c};
 use crate::script::Script;
 
 const CALLS: usize = 200_000;
 const WARMUP: usize = 5;
 const FRAMES: usize = 30;
-
-/// `noise` の関数を作る（None ならループだけ）。
-type Variant = Option<fn(&Lua) -> Function>;
-
-fn lua_variant(lua: &Lua) -> Function {
-    let bit: mlua::Table = lua.globals().get("bit").unwrap();
-    let math: mlua::Table = lua.globals().get("math").unwrap();
-    lua.load(include_str!("lua_noise.lua"))
-        .set_name("=lua_noise")
-        .set_environment(lua.create_table().unwrap())
-        .call((
-            bit.get::<Function>("band").unwrap(),
-            math.get::<Function>("floor").unwrap(),
-            math.get::<Function>("ceil").unwrap(),
-            lua.globals().get::<Function>("error").unwrap(),
-            lua.globals().get::<Function>("select").unwrap(),
-        ))
-        .unwrap()
-}
-
-fn mlua_variant(lua: &Lua) -> Function {
-    lua.create_function(
-        |_, (x, y, z, w): (f64, Option<f64>, Option<f64>, Option<f64>)| {
-            let v = match (y, z, w) {
-                (None, _, _) => noise1_c(x),
-                (Some(y), None, _) => noise2_c(x, y),
-                (Some(y), Some(z), None) => noise3_c(x, y, z),
-                (Some(y), Some(z), Some(w)) => noise4_c(x, y, z, w),
-            };
-            Ok(v)
-        },
-    )
-    .unwrap()
-}
-
-fn ffi_variant(lua: &Lua) -> Function {
-    lua.load_std_libs(StdLib::FFI).unwrap();
-    let ffi: mlua::Table = lua.globals().get("ffi").unwrap();
-    lua.globals().raw_set("ffi", mlua::Nil).unwrap();
-    let ptr = |p: *const ()| mlua::LightUserData(p as *mut std::ffi::c_void);
-    lua.load(
-        r#"
-        local ffi, p1, p2, p3, p4 = ...
-        local f1 = ffi.cast("double (*)(double)", p1)
-        local f2 = ffi.cast("double (*)(double, double)", p2)
-        local f3 = ffi.cast("double (*)(double, double, double)", p3)
-        local f4 = ffi.cast("double (*)(double, double, double, double)", p4)
-        return function(x, y, z, w)
-          if w ~= nil then return f4(x, y, z, w)
-          elseif z ~= nil then return f3(x, y, z)
-          elseif y ~= nil then return f2(x, y) end
-          return f1(x)
-        end
-        "#,
-    )
-    .set_environment(lua.create_table().unwrap())
-    .call((
-        ffi,
-        ptr(noise1_c as *const ()),
-        ptr(noise2_c as *const ()),
-        ptr(noise3_c as *const ()),
-        ptr(noise4_c as *const ()),
-    ))
-    .unwrap()
-}
 
 /// 呼び方。
 #[derive(Clone, Copy)]
@@ -102,7 +37,7 @@ enum Jit {
     AllOff,
 }
 
-/// `dim` 次元で `calls` 回呼ぶ壁紙。`NOISE` が nil なら、ノイズを呼ばずに座標を足すだけ（ループの分）。
+/// `dim` 次元で `calls` 回呼ぶ壁紙。`USE_NOISE` が nil なら、ノイズを呼ばずに座標を足すだけ（ループの分）。
 fn script_src(dim: usize, shape: Shape, calls: usize) -> String {
     let args = |x: &str| {
         let xs = [
@@ -151,7 +86,7 @@ fn script_src(dim: usize, shape: Shape, calls: usize) -> String {
         r#"
         acc = 0
         function update(dt)
-          local f, a = NOISE, 0
+          local f, a = USE_NOISE and noise, 0
           if f then
             for i = 1, {calls} do local x = {coord} {body} end
           else
@@ -164,7 +99,7 @@ fn script_src(dim: usize, shape: Shape, calls: usize) -> String {
 }
 
 /// 1 回の繰り返しあたりのナノ秒（フレームごとの値の中央値と最小値）。
-fn measure(dim: usize, shape: Shape, jit: Jit, variant: Variant) -> (f64, f64, f64) {
+fn measure(dim: usize, shape: Shape, jit: Jit, use_noise: bool) -> (f64, f64, f64) {
     let calls = if jit == Jit::On { CALLS } else { CALLS / 4 };
     let s = Script::from_source(
         &script_src(dim, shape, calls),
@@ -191,10 +126,7 @@ fn measure(dim: usize, shape: Shape, jit: Jit, variant: Variant) -> (f64, f64, f
                 .unwrap();
         }
     }
-    if let Some(v) = variant {
-        let f = v(s.lua());
-        s.lua().globals().set("NOISE", f).unwrap();
-    }
+    s.lua().globals().set("USE_NOISE", use_noise).unwrap();
     let mut ns = Vec::new();
     for i in 0..WARMUP + FRAMES {
         let t = Instant::now();
@@ -209,34 +141,9 @@ fn measure(dim: usize, shape: Shape, jit: Jit, variant: Variant) -> (f64, f64, f
 }
 
 #[test]
-fn three_variants_agree() {
-    let s = Script::from_source("", "t", "T-1", 1, (800, 600)).unwrap();
-    let lua = s.lua();
-    let fs = [lua_variant(lua), mlua_variant(lua), ffi_variant(lua)];
-    for (p, _) in lua_noise::tests::LOVE_VALUES {
-        for d in 1..=4 {
-            let want = lua_noise::noise(&p[..d]).unwrap();
-            for (k, f) in fs.iter().enumerate() {
-                let args: Vec<f64> = p[..d].to_vec();
-                let got: f64 = f.call(mlua::Variadic::from_iter(args)).unwrap();
-                assert!(
-                    (got - want).abs() < 1e-12,
-                    "variant {k} {d}D {p:?}: {got} != {want}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 #[ignore = "計測用。--release で実行する"]
 fn noise_bench() {
-    let variants: [(&str, Variant); 4] = [
-        ("loop only", None),
-        ("B: Lua", Some(lua_variant)),
-        ("C-1: mlua", Some(mlua_variant)),
-        ("C-2: ffi", Some(ffi_variant)),
-    ];
+    let variants = [("loop only", false), ("noise", true)];
     println!("calls/frame = {CALLS}, frames = {FRAMES} (after {WARMUP} warmup)");
     println!("| JIT | shape | dim | variant | median ns/iter | min ns/iter |");
     let cases = [
@@ -250,20 +157,11 @@ fn noise_bench() {
     ];
     for (jit, shape, jit_name, shape_name) in cases {
         for dim in 1..=4 {
-            let mut accs = Vec::new();
-            for (name, v) in variants {
-                let (med, min, acc) = measure(dim, shape, jit, v);
+            for (name, use_noise) in variants {
+                let (med, min, acc) = measure(dim, shape, jit, use_noise);
+                assert!(acc.is_finite());
                 println!("| {jit_name} | {shape_name} | {dim}D | {name} | {med:.1} | {min:.1} |");
-                if v.is_some() {
-                    accs.push(acc);
-                }
             }
-            // 3 つの版が同じ値を足していること。
-            assert!(
-                accs.windows(2)
-                    .all(|w| (w[0] - w[1]).abs() < 1e-6 * w[0].abs()),
-                "{accs:?}"
-            );
         }
     }
 }
