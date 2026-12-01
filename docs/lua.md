@@ -140,6 +140,31 @@ end
 - `keyboard.down` を呼ばない壁紙では、今までどおり `none` のままにし、フォーカスを受け取らない。読み直したときも `none` に戻し、新しいスクリプトが呼んだら、また `on_demand` にする
 - コンポジターの wlr-layer-shell がバージョン 4 より古く `on_demand` を使えなければ、警告を出してキーを使えないままにする（`keyboard.down` は常に `false`）
 
+## 音
+
+`audio.spectrum(i)`・`audio.wave(i)` で、PC で鳴っている音（既定の出力のモニター）のスペクトルと波形を読む。例は `examples/audio.lua`。
+
+```lua
+function draw()
+  clear(0, 0, 0)
+  for i = 1, 512 do
+    local h = audio.spectrum(i) * screen.h
+    rect((i - 1) * screen.w / 512, screen.h - h, screen.w / 512, h)
+  end
+end
+```
+
+| 関数 | 返す値 |
+|---|---|
+| `audio.spectrum(i)` | スペクトルの `i` 本目（0〜1）。`i` は 1〜512 で、0Hz〜12kHz（1 本あたり約 23.4Hz） |
+| `audio.wave(i)` | 波形の `i` 番目のサンプル（0〜1）。`i` は 1〜512 で、直近の 512 サンプルを古い順に並べる。0.5（正確には 128/255）が振幅 0 |
+
+- 値は、GLSL の壁紙の `@iChannelN audio` のテクスチャーと同じ（`audio.spectrum(i)` は x = `i` - 1・y = 0 の値、`audio.wave(i)` は y = 1 の値）。計算のしかたは [GLSL の壁紙の「音」](shader.md#音) を参照
+- `i` が整数でない・1〜512 の外・数でないときはエラーになる
+- 値は毎フレームの `update` の前に更新する。同じフレームの中では、何回呼んでも同じ値になる
+
+音は、`audio.spectrum` か `audio.wave` を初めて呼んだフレームのあとで取り込み始める（読み込みのときに呼んでもよい）。取り込み始める前と、取り込めないときは無音（`audio.spectrum` は 0、`audio.wave` は 128/255）を返す。音を使わない壁紙では取り込まない。読み直して、新しいスクリプトがどちらも呼ばなければ取り込みを止める。取り込み方と、取り込めないときの扱いは [GLSL の壁紙の「音」](shader.md#音) と同じ。
+
 ## サンドボックス
 
 壁紙のスクリプトが使えるのは `math`、`string`、`table`、`bit` と基本関数だけ。
