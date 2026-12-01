@@ -570,4 +570,65 @@ pub mod tests {
                 .contains("w.zip: not a zip file")
         );
     }
+
+    /// `f` を別のスレッドで動かし、2 秒で戻らなければ失敗にする（FIFO の読み込みで止まるのを、
+    /// テストが止まらずに失敗として見るため）。
+    fn within_2s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("did not return within 2 seconds")
+    }
+
+    #[test]
+    fn device_files_are_not_read() {
+        // 終わらないデバイスファイルを、メモリーを使い切るまで読まない（#122）。
+        let e = within_2s(|| Source::disk().read(Path::new("/dev/zero")).err()).unwrap();
+        assert_eq!(e, "/dev/zero: not a regular file");
+        let e = within_2s(|| Source::open(Path::new("/dev/zero")).err()).unwrap();
+        assert_eq!(e, "/dev/zero: not a regular file");
+    }
+
+    #[test]
+    fn fifos_are_not_read() {
+        // 書き手がいない FIFO でも止まらずにエラーにする（#122）。
+        let d = Dir::new("fifo");
+        let fifo = d.0.join("fifo.png");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let want = format!("{}: not a regular file", fifo.display());
+        let p = fifo.clone();
+        let e = within_2s(move || Source::disk().read(&p).err()).unwrap();
+        assert_eq!(e, want);
+        let p = fifo.clone();
+        let e = within_2s(move || Source::open(&p).err()).unwrap();
+        assert_eq!(e, want);
+    }
+
+    #[test]
+    fn directories_are_not_read() {
+        let d = Dir::new("read-dir");
+        let e = Source::disk().read(&d.0).err().unwrap();
+        assert_eq!(e, format!("{}: not a regular file", d.0.display()));
+    }
+
+    #[test]
+    fn regular_files_are_up_to_256_mib() {
+        const LIMIT: u64 = 256 * 1024 * 1024;
+        let d = Dir::new("big");
+        // 疎なファイルで作るので、ディスクは使わない。
+        let p = d.0.join("big.png");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(LIMIT).unwrap();
+        assert_eq!(Source::disk().read(&p).unwrap().len() as u64, LIMIT);
+        f.set_len(LIMIT + 1).unwrap();
+        let want = format!(
+            "{}: the file is 257 MiB (max 256 MiB per file)",
+            p.display()
+        );
+        assert_eq!(Source::disk().read(&p).err().unwrap(), want);
+        assert_eq!(Source::open(&p).err().unwrap(), want);
+    }
 }
