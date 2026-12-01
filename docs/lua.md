@@ -140,9 +140,38 @@ end
 - `keyboard.down` を呼ばない壁紙では、今までどおり `none` のままにし、フォーカスを受け取らない。読み直したときも `none` に戻し、新しいスクリプトが呼んだら、また `on_demand` にする
 - コンポジターの wlr-layer-shell がバージョン 4 より古く `on_demand` を使えなければ、警告を出してキーを使えないままにする（`keyboard.down` は常に `false`）
 
+## 時刻
+
+`date()` は、呼んだ時点のローカル時刻を表で返す。表の形は Lua の `os.date("*t")` と同じで、1 秒未満の値（`frac`）と UTC からのずれ（`utcoff`）を足してある。`load()` の中でも使える。例は `examples/clock.lua`。
+
+```lua
+function draw()
+  local t = date()
+  local s = t.sec + t.frac          -- なめらかに動く秒針
+  local utc_hour = (t.hour - t.utcoff / 3600) % 24
+end
+```
+
+| フィールド | 内容 |
+|---|---|
+| `year` | 年（例: 2026） |
+| `month` | 月（1〜12） |
+| `day` | 日（1〜31） |
+| `hour`, `min` | 時（0〜23）、分（0〜59） |
+| `sec` | 秒（0〜59。うるう秒は 60）。整数 |
+| `wday` | 曜日（1〜7、日曜が 1） |
+| `yday` | 1 月 1 日からの日数（1〜366） |
+| `isdst` | 夏時間か（`true` / `false`） |
+| `frac` | 1 秒未満の値（0 以上 1 未満の小数） |
+| `utcoff` | UTC からのずれ（秒、東が正。日本時間なら 32400） |
+
+- タイムゾーンは kagegami を起動した環境のもの（環境変数 `TZ` など）
+- 呼ぶたびに、その時点の時刻を読む。1 フレームの中で 2 回呼ぶと `frac` などが違うことがある。同じ値を使いたいときは、表を変数に入れて使う
+- `os` は使えないままで、`os.date` の書式の文字列（`"%H:%M"` など）は使えない。`date` に引数を渡すとエラーになる（後ろに付いた `nil` は数えない）。文字列にするときは `string.format("%02d:%02d", t.hour, t.min)` などを使う
+
 ## サンドボックス
 
-壁紙のスクリプトが使えるのは `math`、`string`、`table`、`bit` と基本関数だけ。
+壁紙のスクリプトが使えるのは `math`、`string`、`table`、`bit` と基本関数だけ（ほかに、このページに書いた関数と変数）。
 `io`、`os`、`require`、`load` 系、`debug`、`ffi`、`jit`、`coroutine`、`getfenv` / `setfenv`、`string.dump` は使えない。
 バイトコードは読み込めない（テキストのスクリプトだけ）。
 `print` は標準エラー出力に出る。
