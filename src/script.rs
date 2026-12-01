@@ -1,6 +1,6 @@
 //! 壁紙スクリプト（LuaJIT）の実行環境。
 //!
-//! 出力ごとに独立した Lua state を 1 つ持つ。スクリプトに渡すのは画面とマウスの情報だけで、
+//! 出力ごとに独立した Lua state を 1 つ持つ。スクリプトに渡すのは画面・マウス・キーボードの情報とローカル時刻だけで、
 //! ファイルや OS には触れられないようにしている。
 
 use std::rc::Rc;
@@ -351,6 +351,35 @@ fn host_fns(
 /// prelude は ffi で `buf`（図形）と `image_buf`（画像）に直接頂点を書き、満杯になったときや
 /// フレームの終わりに `take(n)`・`take_images(n, 画像の番号)` で DrawList へ移す。
 /// ffi は prelude の upvalue にしか残らない。
+/// Lua の `date()`: 呼んだ時点のローカル時刻を、`os.date("*t")` と同じ形の表で返す（#82）。
+/// 書式の文字列は受け付けない。
+fn lua_date(lua: &Lua, args: mlua::Variadic<mlua::Value>) -> mlua::Result<Table> {
+    if args.iter().any(|v| !v.is_nil()) {
+        return Err(mlua::Error::runtime(
+            "date: takes no arguments (format strings are not supported)",
+        ));
+    }
+    let t = crate::clock::local_now()
+        .ok_or_else(|| mlua::Error::runtime("date: cannot read the local time"))?;
+    date_table(lua, &t)
+}
+
+fn date_table(lua: &Lua, t: &crate::clock::LocalTime) -> mlua::Result<Table> {
+    let tbl = lua.create_table_with_capacity(0, 11)?;
+    tbl.set("year", t.year)?;
+    tbl.set("month", t.month)?;
+    tbl.set("day", t.day)?;
+    tbl.set("hour", t.hour)?;
+    tbl.set("min", t.min)?;
+    tbl.set("sec", t.sec)?;
+    tbl.set("wday", t.wday)?;
+    tbl.set("yday", t.yday)?;
+    tbl.set("isdst", t.isdst)?;
+    tbl.set("frac", t.frac)?;
+    tbl.set("utcoff", t.utcoff)?;
+    Ok(tbl)
+}
+
 fn install_prelude(
     lua: &Lua,
     buf: *mut Vertex,
@@ -493,7 +522,7 @@ impl Script {
         let string: Table = g.get("string")?;
         string.raw_set("dump", mlua::Nil)?;
 
-        // 出力ごとに乱数を変える（スクリプトからは時刻を取れないため）。
+        // 出力ごと・読み直すごとに乱数を変える（スクリプトが種を選ばなくても違う並びになるように）。
         let math: Table = g.get("math")?;
         math.get::<Function>("randomseed")?
             .call::<()>((seed % (1 << 52)) as f64)?;
@@ -560,6 +589,7 @@ impl Script {
         audio.set("spectrum", audio_reader(&lua, "spectrum", 0)?)?;
         audio.set("wave", audio_reader(&lua, "wave", crate::audio::WIDTH)?)?;
         g.set("audio", &audio)?;
+        g.set("date", lua.create_function(lua_date)?)?;
 
         // 無限ループ対策。JIT コンパイルされたコードでは呼ばれないことがあるので、
         // 最終的な歯止めは main 側の watchdog が担う。
@@ -732,6 +762,73 @@ mod tests {
             assert(string.dump == nil, "string.dump should be nil")
         "#;
         s.lua.load(check).exec().unwrap();
+    }
+
+    #[test]
+    fn date_returns_the_local_time_like_os_date() {
+        let s = run("").unwrap();
+        let check = r#"
+            assert(os == nil, "os should stay nil")
+            local t = date()
+            for _, k in ipairs({ "year", "month", "day", "hour", "min", "sec", "wday", "yday" }) do
+                assert(type(t[k]) == "number" and t[k] == math.floor(t[k]), k)
+            end
+            assert(t.year >= 2024, "year")
+            assert(t.month >= 1 and t.month <= 12, "month")
+            assert(t.wday >= 1 and t.wday <= 7, "wday")
+            assert(t.yday >= 1 and t.yday <= 366, "yday")
+            assert(type(t.isdst) == "boolean", "isdst")
+            assert(t.frac >= 0 and t.frac < 1, "frac")
+            assert(t.utcoff == math.floor(t.utcoff), "utcoff")
+            assert(type(date(nil).year) == "number", "trailing nil is allowed")
+        "#;
+        s.lua.load(check).exec().unwrap();
+        let utcoff: i64 = s.lua.load("return date().utcoff").eval().unwrap();
+        assert_eq!(utcoff, crate::clock::local_now().unwrap().utcoff);
+    }
+
+    #[test]
+    fn date_table_maps_each_field() {
+        let lua = Lua::new();
+        let t = crate::clock::LocalTime {
+            year: 2026,
+            month: 7,
+            day: 15,
+            hour: 13,
+            min: 45,
+            sec: 30,
+            wday: 4,
+            yday: 196,
+            isdst: true,
+            frac: 0.5,
+            utcoff: -14400,
+        };
+        lua.globals()
+            .set("t", date_table(&lua, &t).unwrap())
+            .unwrap();
+        let check = r#"
+            local want = { year = 2026, month = 7, day = 15, hour = 13, min = 45, sec = 30,
+                wday = 4, yday = 196, isdst = true, frac = 0.5, utcoff = -14400 }
+            local n = 0
+            for k, v in pairs(t) do
+                assert(want[k] == v, k)
+                n = n + 1
+            end
+            assert(n == 11, "field count")
+        "#;
+        lua.load(check).exec().unwrap();
+    }
+
+    #[test]
+    fn date_works_in_load_and_rejects_format_strings() {
+        let s = run("function load() y = date().year end").unwrap();
+        let y: i32 = s.lua.globals().get("y").unwrap();
+        assert_eq!(y, crate::clock::local_now().unwrap().year);
+        let e = run(r#"local t = date("%H:%M")"#).err().unwrap();
+        assert!(
+            e.contains("date: takes no arguments (format strings are not supported)"),
+            "{e}"
+        );
     }
 
     #[test]

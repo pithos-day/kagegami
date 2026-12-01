@@ -161,20 +161,14 @@ pub fn wrap(common: Option<&str>, src: &str, kind: PassKind, dims: [Dim; 4]) -> 
 
 /// `iDate`: (年, 月 - 1, 日, 0 時からの秒数)。ローカル時刻。
 pub fn local_date() -> [f32; 4] {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let t = now.as_secs() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+    let Some(t) = crate::clock::local_now() else {
         return [0.0; 4];
-    }
-    let secs = (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) as f64
-        + f64::from(now.subsec_nanos()) / 1e9;
+    };
+    let secs = f64::from(t.hour * 3600 + t.min * 60 + t.sec) + t.frac;
     [
-        (tm.tm_year + 1900) as f32,
-        tm.tm_mon as f32,
-        tm.tm_mday as f32,
+        t.year as f32,
+        (t.month - 1) as f32,
+        t.day as f32,
         secs as f32,
     ]
 }
