@@ -47,13 +47,16 @@ pub struct Segment {
     pub quads: usize,
 }
 
-/// 図形の頂点の列（`batch.vertices`）を縮める条件（#108）。図形の多いフレームの後に、一時的に増えた
-/// 領域を戻す。値は #138 で測って決めた（下限 1 万図形分・倍率 4・5 秒）。
+/// `DrawList` の図形の頂点・画像の頂点・区間の列を縮める条件（#108・#137）。図形や画像の多いフレームの
+/// 後に、一時的に増えた領域を戻す。値は #138 で測って決めた（下限 1 万図形分・倍率 4・5 秒）。#141 で、
+/// 画像の頂点と区間にも同じ値を使うことにした。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShrinkPolicy {
-    /// capacity（頂点数）がこれ以下なら縮めない。縮めるのもこの大きさまで。
+    /// capacity（頂点数）がこれ以下なら縮めない。縮めるのもこの大きさまで。画像の頂点も同じ数、区間は
+    /// その 1/4（四角形の数と同じ単位）を使う。
     min_capacity: usize,
-    /// capacity が、使った頂点の最大（に `PRELUDE_CAP` を足したもの）のこの倍数を超えたら、縮める候補にする。
+    /// capacity が、使った量の最大（図形の頂点は `PRELUDE_CAP` を足したもの）のこの倍数を超えたら、
+    /// 縮める候補にする。
     ratio: usize,
     /// 縮める候補の状態がこれだけ続いたら縮める。
     after: Duration,
@@ -1122,6 +1125,132 @@ mod tests {
             Rc::new(images),
             Some(crate::cli::DEFAULT_MEMORY_LIMIT),
         )
+    }
+
+    /// 画像の頂点を `images` 個、区間を `segments` 個積んだフレームを、`t` 秒の時刻で終えて次のフレームを
+    /// 始める。
+    fn shrink_frame_images(dl: &mut DrawList, t0: Instant, t: f64, images: usize, segments: usize) {
+        dl.images.resize(images, ImageVertex::default());
+        dl.segments
+            .resize(segments, seg(Kind::Image(0), Blend::Alpha, 0, 0));
+        dl.reset(t0 + Duration::from_secs_f64(t));
+    }
+
+    /// 画像の頂点と区間の列も、使った量に比べて大きい状態が 5 秒続いたら、その間の最大に合わせて縮める
+    /// （#137）。下限は、画像の頂点が `min_capacity`（1000）、区間がその 1/4（250）。
+    #[test]
+    fn images_and_segments_shrink_after_five_idle_seconds() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(0);
+        dl.images.reserve_exact(1_000_000);
+        dl.segments.reserve_exact(250_000);
+        for i in 0..50 {
+            let (images, segments) = if i == 10 { (2000, 600) } else { (400, 100) };
+            shrink_frame_images(&mut dl, t0, i as f64 * 0.1, images, segments);
+            assert!(dl.images.capacity() >= 1_000_000, "frame {i}");
+            assert!(dl.segments.capacity() >= 250_000, "frame {i}");
+        }
+        shrink_frame_images(&mut dl, t0, 5.0, 400, 100);
+        let (images, segments) = (dl.images.capacity(), dl.segments.capacity());
+        assert!((2000..1_000_000).contains(&images), "images {images}");
+        assert!((600..250_000).contains(&segments), "segments {segments}");
+
+        // 下限以下の capacity は縮めない。
+        let mut dl = shrink_list(0);
+        dl.images.reserve_exact(1000);
+        dl.segments.reserve_exact(250);
+        let caps = (dl.images.capacity(), dl.segments.capacity());
+        for i in 0..100 {
+            shrink_frame_images(&mut dl, t0, i as f64, 0, 0);
+        }
+        assert_eq!((dl.images.capacity(), dl.segments.capacity()), caps);
+    }
+
+    /// 画像や区間の多いフレームが 5 秒より短い間隔で来るなら縮めない。`clear()` で捨てた分も使った量に
+    /// 数える（#137）。
+    #[test]
+    fn images_and_segments_keep_capacity_while_heavy_frames_recur() {
+        let t0 = Instant::now();
+        let mut dl = shrink_list(0);
+        dl.images.reserve_exact(1_000_000);
+        dl.segments.reserve_exact(250_000);
+        for i in 0..200 {
+            let (images, segments) = if i % 40 == 0 {
+                (300_000, 80_000)
+            } else {
+                (400, 100)
+            };
+            shrink_frame_images(&mut dl, t0, i as f64 * 0.1, images, segments);
+            assert!(dl.images.capacity() >= 1_000_000, "frame {i}");
+            assert!(dl.segments.capacity() >= 250_000, "frame {i}");
+        }
+        for i in 200..300 {
+            dl.images.resize(300_000, ImageVertex::default());
+            dl.segments
+                .resize(80_000, seg(Kind::Image(0), Blend::Alpha, 0, 0));
+            dl.discard();
+            shrink_frame_images(&mut dl, t0, i as f64, 400, 100);
+            assert!(dl.images.capacity() >= 1_000_000, "frame {i}");
+            assert!(dl.segments.capacity() >= 250_000, "frame {i}");
+        }
+    }
+
+    /// 画像の頂点と区間の列を縮めた後のフレームでも、画像と図形が正しい順番と区間で入る（#137）。
+    #[test]
+    fn draws_images_correctly_after_shrinking() {
+        let s = run_images(
+            "big = true
+             function draw()
+               if big then
+                 for i = 1, 50000 do image('a', i, 0) circle(i, 5, 1) end
+               end
+               image('b', 1, 2)
+               circle(777, 888, 5)
+             end",
+        )
+        .unwrap();
+        s.lua().app_data_mut::<DrawList>().unwrap().shrink = ShrinkPolicy {
+            min_capacity: 1000,
+            ratio: 4,
+            after: Duration::ZERO,
+        };
+        let caps = |s: &Script| {
+            let dl = s.frame(0.0).unwrap();
+            assert_eq!(dl.quads(), if dl.images.len() > 4 { 100_002 } else { 2 });
+            (dl.images.capacity(), dl.segments.capacity())
+        };
+        let (big_images, big_segments) = caps(&s);
+        caps(&s);
+        s.lua().globals().set("big", false).unwrap();
+        caps(&s);
+        let dl = s.frame(0.0).unwrap();
+        assert!(
+            dl.images.capacity() < big_images / 4,
+            "{}",
+            dl.images.capacity()
+        );
+        assert!(
+            dl.segments.capacity() < big_segments / 4,
+            "{}",
+            dl.segments.capacity()
+        );
+        assert_eq!(
+            dl.segments,
+            vec![
+                seg(Kind::Image(1), Blend::Alpha, 0, 1),
+                seg(Kind::Shapes, Blend::Alpha, 0, 1),
+            ]
+        );
+        assert_eq!(dl.images[0].pos, [1.0, 2.0]);
+        drop(dl);
+        s.lua().globals().set("big", true).unwrap();
+        let dl = s.frame(0.0).unwrap();
+        assert_eq!(dl.segments.len(), 100_002);
+        assert_eq!(
+            dl.segments[100_000],
+            seg(Kind::Image(1), Blend::Alpha, 50_000, 1)
+        );
+        assert_eq!(dl.images[50_000 * 4].pos, [1.0, 2.0]);
     }
 
     /// 1 フレーム描いて、エラーを返す（エラーにならなければ panic）。
