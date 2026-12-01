@@ -645,25 +645,27 @@ impl Script {
         }
     }
 
+    // `set_screen`・`set_mouse` はフレームの外（`BusyGuard` の外）で呼ばれるので、
+    // `raw_set` で書き、スクリプトが付けた `__newindex` を呼ばない（#119）。
     pub fn set_screen(&self, screen_size: (u32, u32)) -> Result<(), String> {
         (|| -> mlua::Result<()> {
-            self.screen.set("w", screen_size.0)?;
-            self.screen.set("h", screen_size.1)
+            self.screen.raw_set("w", screen_size.0)?;
+            self.screen.raw_set("h", screen_size.1)
         })()
         .map_err(|e| e.to_string())
     }
 
     pub fn set_mouse(&self, m: &MouseState) -> Result<(), String> {
         (|| -> mlua::Result<()> {
-            self.mouse.set("x", m.x)?;
-            self.mouse.set("y", m.y)?;
-            self.mouse.set("inside", m.inside)?;
-            self.mouse.set("left", m.left)?;
-            self.mouse.set("right", m.right)?;
-            self.mouse.set("middle", m.middle)?;
-            self.mouse.set("press_x", m.press_x)?;
-            self.mouse.set("press_y", m.press_y)?;
-            self.mouse.set("dragging", m.dragging)
+            self.mouse.raw_set("x", m.x)?;
+            self.mouse.raw_set("y", m.y)?;
+            self.mouse.raw_set("inside", m.inside)?;
+            self.mouse.raw_set("left", m.left)?;
+            self.mouse.raw_set("right", m.right)?;
+            self.mouse.raw_set("middle", m.middle)?;
+            self.mouse.raw_set("press_x", m.press_x)?;
+            self.mouse.raw_set("press_y", m.press_y)?;
+            self.mouse.raw_set("dragging", m.dragging)
         })()
         .map_err(|e| e.to_string())
     }
