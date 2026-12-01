@@ -328,6 +328,10 @@ fn lua_date(lua: &Lua, args: mlua::Variadic<mlua::Value>) -> mlua::Result<Table>
     }
     let t = crate::clock::local_now()
         .ok_or_else(|| mlua::Error::runtime("date: cannot read the local time"))?;
+    date_table(lua, &t)
+}
+
+fn date_table(lua: &Lua, t: &crate::clock::LocalTime) -> mlua::Result<Table> {
     let tbl = lua.create_table_with_capacity(0, 11)?;
     tbl.set("year", t.year)?;
     tbl.set("month", t.month)?;
@@ -479,7 +483,7 @@ impl Script {
         let string: Table = g.get("string")?;
         string.raw_set("dump", mlua::Nil)?;
 
-        // 出力ごとに乱数を変える（スクリプトは乱数の種に使う時刻を自分で選べないため）。
+        // 出力ごと・読み直すごとに乱数を変える（スクリプトが種を選ばなくても違う並びになるように）。
         let math: Table = g.get("math")?;
         math.get::<Function>("randomseed")?
             .call::<()>((seed % (1 << 52)) as f64)?;
@@ -724,6 +728,38 @@ mod tests {
         s.lua.load(check).exec().unwrap();
         let utcoff: i64 = s.lua.load("return date().utcoff").eval().unwrap();
         assert_eq!(utcoff, crate::clock::local_now().unwrap().utcoff);
+    }
+
+    #[test]
+    fn date_table_maps_each_field() {
+        let lua = Lua::new();
+        let t = crate::clock::LocalTime {
+            year: 2026,
+            month: 7,
+            day: 15,
+            hour: 13,
+            min: 45,
+            sec: 30,
+            wday: 4,
+            yday: 196,
+            isdst: true,
+            frac: 0.5,
+            utcoff: -14400,
+        };
+        lua.globals()
+            .set("t", date_table(&lua, &t).unwrap())
+            .unwrap();
+        let check = r#"
+            local want = { year = 2026, month = 7, day = 15, hour = 13, min = 45, sec = 30,
+                wday = 4, yday = 196, isdst = true, frac = 0.5, utcoff = -14400 }
+            local n = 0
+            for k, v in pairs(t) do
+                assert(want[k] == v, k)
+                n = n + 1
+            end
+            assert(n == 11, "field count")
+        "#;
+        lua.load(check).exec().unwrap();
     }
 
     #[test]
