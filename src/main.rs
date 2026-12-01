@@ -13,6 +13,7 @@ mod gl_program;
 mod gpu_test;
 mod gpu_usage;
 mod image;
+mod kept_frame;
 mod keyboard;
 mod lua_images;
 mod lua_noise;

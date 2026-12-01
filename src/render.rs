@@ -16,6 +16,7 @@ use glow::HasContext;
 
 use crate::egl::EglContext;
 use crate::gl_program::{self, ProgramError};
+use crate::kept_frame::KeptFrame;
 use crate::script::Kind;
 
 /// 1 回の draw call に詰める四角形の上限（u16 インデックスに収まる数）。
@@ -660,16 +661,64 @@ impl Renderer {
 
     /// スクリプトが積んだ描画命令を描く。画像をまだテクスチャーにしていなければ、ここで作る。
     /// テクスチャーを作れなかったときはエラーを返す（何も描かない）。
+    ///
+    /// `kept` があれば（`-- @keep`、#83）、そのテクスチャーに描いてから、いまつないである
+    /// framebuffer へ写す。`clear` を呼ばなかったフレームは、テクスチャーに残った絵の上に描く。
+    /// `kept` が無ければ、`clear` を呼ばなかったフレームは黒から描く。
     pub fn submit(
         &mut self,
         dl: &crate::script::DrawList,
         images: &crate::lua_images::Images,
+        kept: Option<&KeptFrame>,
+    ) -> Result<(), String> {
+        let Some(k) = kept else {
+            return self.draw_list(dl, images, true);
+        };
+        let (w, h) = (k.size().0 as i32, k.size().1 as i32);
+        unsafe {
+            let screen = self
+                .gl
+                .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(k.framebuffer()));
+            let r = self.draw_list(dl, images, false);
+            // エラーのときも、つなぎ直してから返す（呼んだ側が画面を黒で塗るため）。
+            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
+            if r.is_ok() {
+                self.gl.blit_framebuffer(
+                    0,
+                    0,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+            }
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            r
+        }
+    }
+
+    /// 描画命令を、いまつないである framebuffer に描く。`clear` を呼ばなかったフレームは、
+    /// `clear_black` なら黒で塗ってから、そうでなければ塗らずに描く。
+    fn draw_list(
+        &mut self,
+        dl: &crate::script::DrawList,
+        images: &crate::lua_images::Images,
+        clear_black: bool,
     ) -> Result<(), String> {
         if dl.segments.iter().any(|s| s.kind != Kind::Shapes) {
             images.upload(&self.gl)?;
         }
-        let [r, g, b] = dl.clear.unwrap_or([0.0; 3]);
-        self.clear(r, g, b);
+        match dl.clear {
+            Some([r, g, b]) => self.clear(r, g, b),
+            None if clear_black => self.clear(0.0, 0.0, 0.0),
+            None => {}
+        }
         for s in &dl.segments {
             match s.kind {
                 Kind::Shapes => {

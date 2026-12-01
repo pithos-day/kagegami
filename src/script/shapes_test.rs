@@ -253,7 +253,7 @@ mod gpu {
         let dl = s.frame(0.0).unwrap();
         let out = gpu_test::render(&gl, (W, H), || {
             renderer.begin((W, H), (W, H));
-            renderer.submit(&dl, s.images()).unwrap();
+            renderer.submit(&dl, s.images(), None).unwrap();
         });
         let px = out.as_chunks::<4>().0;
         // 行 0 が下端なので、上下を入れ替える。
