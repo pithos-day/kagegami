@@ -46,6 +46,10 @@ fn main() -> ExitCode {
             println!("{}", cli::USAGE);
             return ExitCode::SUCCESS;
         }
+        Ok(cli::ParseResult::Version) => {
+            println!("{}", cli::VERSION);
+            return ExitCode::SUCCESS;
+        }
         Err(e) => {
             eprintln!("kagegami: {e}\n{}", cli::USAGE);
             return ExitCode::from(2);

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: kagegami [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
+pub const USAGE: &str = "usage: kagegami [-h] [-V] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
 
 /// `--scale` で受け付ける範囲。
 pub const SCALE_MIN: f64 = 0.25;
@@ -45,7 +45,11 @@ pub struct Args {
 pub enum ParseResult {
     Run(Args),
     Help,
+    Version,
 }
+
+/// `--version` で出す文字列。版は `Cargo.toml` の `version` から取る。
+pub const VERSION: &str = concat!("kagegami ", env!("CARGO_PKG_VERSION"));
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, String> {
     let mut fps = 60.0;
@@ -58,6 +62,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, Str
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(ParseResult::Help),
+            "-V" | "--version" => return Ok(ParseResult::Version),
             "-p" | "--perf" => perf = true,
             "-o" | "--output" => {
                 let v = iter.next().ok_or(format!("{arg} requires a value"))?;
@@ -128,6 +133,14 @@ mod tests {
             Ok(ParseResult::Run(a)) => a,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn version_flag_wins_over_other_args() {
+        assert_eq!(p(&["-V"]), Ok(ParseResult::Version));
+        assert_eq!(p(&["--version"]), Ok(ParseResult::Version));
+        assert_eq!(p(&["a.lua", "--version"]), Ok(ParseResult::Version));
+        assert_eq!(VERSION, format!("kagegami {}", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
