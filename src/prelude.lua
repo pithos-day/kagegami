@@ -42,7 +42,7 @@ images = nil
 local AA_PAD = 1.0
 local FILL_RADIUS = 8192.0
 local MIN_HALF_SIZE = 1e-4
-local MAX_MITER = 4.0
+local MAX_MITER = 1000.0
 local MIN_EDGE = 1e-4
 local PI = 3.14159265358979
 
