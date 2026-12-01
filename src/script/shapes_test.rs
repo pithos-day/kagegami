@@ -324,6 +324,25 @@ mod gpu {
         assert!(partial > 20, "{partial}");
     }
 
+    /// 鋭い角の近くでも、辺の外側のアンチエイリアスが欠けない。
+    /// 細い三角形の先端の近く（幅 1px 未満）も、幅に見合う薄さで描かれる。
+    #[test]
+    fn sharp_corners_keep_their_antialiasing() {
+        // 底辺の幅 4px、高さ 180px。y = 20 の行の幅は約 0.23px、y = 35 では約 0.57px。
+        let Some(img) = render("function draw() triangle(98, 190, 102, 190, 100, 10) end") else {
+            return;
+        };
+        for y in [20, 35] {
+            let width = 4.0 * (y as f32 + 0.5 - 10.0) / 180.0;
+            let sum: u32 = (90..110).map(|x| at(&img, x, y)[0] as u32).sum();
+            let expected = width * 255.0;
+            assert!(
+                (sum as f32 - expected).abs() < 0.12 * 255.0,
+                "y = {y}: sum {sum}, expected about {expected}"
+            );
+        }
+    }
+
     #[test]
     fn ellipse_has_its_radii_and_turns() {
         let Some(img) = render("function draw() ellipse(100, 100, 80, 30) end") else {
