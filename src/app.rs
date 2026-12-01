@@ -1009,6 +1009,8 @@ impl App {
     /// 壁紙のファイルを読み、i 番目の出力の壁紙にする。`seed` は Lua の乱数の種。
     /// 失敗したら、それまでの壁紙をそのまま残してエラーを返す。
     fn load_content(&mut self, i: usize, seed: u64) -> Result<(), String> {
+        // 展開した量とデコードした画素は、出力 1 つの読み込みごとに数える（#121）。
+        self.source.begin_load();
         if self.is_shader() {
             return self.load_shader(i);
         }

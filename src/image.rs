@@ -67,23 +67,33 @@ pub fn load_all(
     })
 }
 
-/// ファイルを読んでデコードする。縦横のどちらかが `max_size` を超えたら、画素をデコードする前にエラーにする。
+/// ファイルを読んでデコードする。縦横のどちらかが `max_size` を超えるか、壁紙のデコードした画素の
+/// 合計が上限を超えたら（`Source::reserve_pixels`、#121）、画素をデコードする前にエラーにする。
 pub fn load(source: &crate::source::Source, path: &Path, max_size: u32) -> Result<Image, String> {
     let bytes = source.read(path)?;
-    decode(&bytes, max_size).map_err(|e| format!("{}: {e}", path.display()))
+    decode_with(&bytes, max_size, &|w, h| source.reserve_pixels(w, h))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[cfg(test)]
 pub fn decode(bytes: &[u8], max_size: u32) -> Result<Image, String> {
+    decode_with(bytes, max_size, &|_, _| Ok(()))
+}
+
+/// 画素をデコードする前に縦横を確かめる関数。
+type Reserve<'a> = &'a dyn Fn(u32, u32) -> Result<(), String>;
+
+fn decode_with(bytes: &[u8], max_size: u32, reserve: Reserve) -> Result<Image, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(bytes, max_size)
+        decode_png(bytes, max_size, reserve)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg(bytes, max_size)
+        decode_jpeg(bytes, max_size, reserve)
     } else {
         Err("unsupported image format (PNG and JPEG only)".into())
     }
 }
 
-fn check_size(width: u32, height: u32, max_size: u32) -> Result<(), String> {
+fn check_size(width: u32, height: u32, max_size: u32, reserve: Reserve) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err(format!("empty image ({width}x{height})"));
     }
@@ -92,17 +102,17 @@ fn check_size(width: u32, height: u32, max_size: u32) -> Result<(), String> {
             "image is too large ({width}x{height}, max {max_size}x{max_size} on this GPU)"
         ));
     }
-    Ok(())
+    reserve(width, height)
 }
 
-fn decode_png(bytes: &[u8], max_size: u32) -> Result<Image, String> {
+fn decode_png(bytes: &[u8], max_size: u32, reserve: Reserve) -> Result<Image, String> {
     let mut d = png::Decoder::new(Cursor::new(bytes));
     // 大きさは下で GPU の上限と比べるので、png の既定（64MiB）では制限しない。
     d.set_limits(png::Limits { bytes: usize::MAX });
     d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = d.read_info().map_err(|e| format!("PNG: {e}"))?;
     let (width, height) = (r.info().width, r.info().height);
-    check_size(width, height, max_size)?;
+    check_size(width, height, max_size, reserve)?;
     let size = r.output_buffer_size().ok_or("PNG: image is too large")?;
     let mut buf = vec![0; size];
     let info = r.next_frame(&mut buf).map_err(|e| format!("PNG: {e}"))?;
@@ -130,7 +140,7 @@ fn expand(src: &[u8], n: usize, f: impl Fn(&[u8]) -> [u8; 4]) -> Vec<u8> {
     out
 }
 
-fn decode_jpeg(bytes: &[u8], max_size: u32) -> Result<Image, String> {
+fn decode_jpeg(bytes: &[u8], max_size: u32, reserve: Reserve) -> Result<Image, String> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     // strict mode: 途中で切れたファイルを、足りない部分を埋めてデコードせずにエラーにする（#36）。
     let options = DecoderOptions::default()
@@ -141,7 +151,7 @@ fn decode_jpeg(bytes: &[u8], max_size: u32) -> Result<Image, String> {
     let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     d.decode_headers().map_err(|e| format!("JPEG: {e}"))?;
     let (w, h) = d.dimensions().ok_or("JPEG: no dimensions")?;
-    check_size(w as u32, h as u32, max_size)?;
+    check_size(w as u32, h as u32, max_size, reserve)?;
     let orientation = d.exif().and_then(|e| exif_orientation(e)).unwrap_or(1);
     let rgba = d.decode().map_err(|e| format!("JPEG: {e}"))?;
     if rgba.len() != w * h * 4 {
@@ -412,6 +422,59 @@ mod tests {
         decode(&full, 2048).unwrap();
         let e = decode(&full[..full.len() / 2], 2048).unwrap_err();
         assert!(e.starts_with("JPEG:"), "{e}");
+    }
+
+    /// 画素がほとんどない PNG。縦横を読むところまでは進み、画素のデコードでエラーになる。
+    fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        // 8 ビットの RGBA、圧縮・フィルター・インターレースは 0。
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&[0; 16], 6),
+        );
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn decoded_pixels_of_a_wallpaper_are_limited_before_decoding() {
+        // #121: 4096×4096 の RGBA は 64 MiB。16 枚で上限（1 GiB）ちょうど。
+        let d = crate::source::tests::Dir::new("pixel-limit");
+        let big = d.write("big.png", &png_header_only(4096, 4096));
+        let source = crate::source::Source::disk();
+        for _ in 0..16 {
+            // 上限の内なので、画素のデコードまで進んでエラーになる。
+            let e = load(&source, &big, 16384).unwrap_err();
+            assert!(e.contains(": PNG: "), "{e}");
+        }
+        // 同じファイルでも数える。上限を超えたら、画素をデコードする前に止める。超えた分は数えない。
+        let e = load(&source, &big, 16384).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "{}: the wallpaper's images are 1088 MiB when decoded (max 1024 MiB). \
+                 Use fewer or smaller images",
+                big.display()
+            )
+        );
+        // JPEG も同じ（512×512 は 1 MiB）。
+        let e = load(&source, Path::new("examples/images/plasma.jpg"), 16384).unwrap_err();
+        assert!(
+            e.contains("the wallpaper's images are 1025 MiB when decoded (max 1024 MiB)"),
+            "{e}"
+        );
     }
 
     #[test]
