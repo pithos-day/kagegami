@@ -1,4 +1,5 @@
 mod app;
+mod audio;
 #[cfg(feature = "gpu-bench")]
 mod bench;
 mod buffers;

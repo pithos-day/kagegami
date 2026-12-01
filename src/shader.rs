@@ -7,7 +7,7 @@
 //! `samplerCube` で宣言する。Cubemap A（#72）のパスは、`mainCubemap` を 6 面それぞれに描く。
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 
@@ -42,6 +42,7 @@ precision highp sampler2D;
 const PREFIX_UNIFORMS: &str = "uniform vec3 iResolution;
 uniform float iTime;
 uniform float iTimeDelta;
+uniform float iFrameRate;
 uniform int iFrame;
 uniform vec4 iMouse;
 uniform vec4 iDate;
@@ -200,6 +201,42 @@ pub struct Uniforms {
     pub frame: i32,
     pub mouse: [f32; 4],
     pub date: [f32; 4],
+    pub frame_rate: f32,
+}
+
+/// `iFrameRate` を更新する間隔。Shadertoy と同じ（#87）。
+const FRAME_RATE_WINDOW: Duration = Duration::from_millis(500);
+
+/// `iFrameRate` の値（#87）。描いたフレームを数え、前の更新から 500 ms を超えたら
+/// `フレーム数 / 経過秒` に更新する。それまでは前の値を保つ。最初の更新までは `--fps` の値。
+/// 描かなかった間（出力が隠れているときなど）も経過時間に含める。
+pub struct FrameRate {
+    value: f32,
+    frames: u32,
+    since: Option<Instant>,
+}
+
+impl FrameRate {
+    pub fn new(target_fps: f64) -> Self {
+        Self {
+            value: target_fps as f32,
+            frames: 0,
+            since: None,
+        }
+    }
+
+    /// 1 フレーム描くときに呼び、このフレームの `iFrameRate` を返す。
+    pub fn tick(&mut self, now: Instant) -> f32 {
+        let since = *self.since.get_or_insert(now);
+        self.frames += 1;
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed > FRAME_RATE_WINDOW {
+            self.value = (f64::from(self.frames) / elapsed.as_secs_f64()) as f32;
+            self.frames = 0;
+            self.since = Some(now);
+        }
+        self.value
+    }
 }
 
 /// `iChannel0`〜`3` に渡す画像・キューブマップ・3D ノイズ（Cubemap A のパスは含まない）。どれも指定していないチャンネルは
@@ -374,8 +411,8 @@ impl Bindings {
         }
     }
 
-    /// チャンネル `i` をキーボードの入力のテクスチャーにする（#69）。
-    pub fn set_keyboard(&mut self, i: usize, t: &crate::texture::Texture) {
+    /// チャンネル `i` をキーボードの入力（#69）や音（#81）のテクスチャーにする。
+    pub fn set_input(&mut self, i: usize, t: &crate::texture::Texture) {
         self.textures[i] = (glow::TEXTURE_2D, t.tex);
         self.samplers[i] = None;
         self.resolutions[i * 3] = t.width as f32;
@@ -411,7 +448,7 @@ impl Bindings {
 pub struct ShaderProgram {
     program: glow::Program,
     vao: glow::VertexArray,
-    loc: [Option<glow::UniformLocation>; 7],
+    loc: [Option<glow::UniformLocation>; 8],
     /// Cubemap A のパスの `kagegami_face`・`kagegami_size`。ほかのパスでは None。
     face_loc: [Option<glow::UniformLocation>; 2],
 }
@@ -456,6 +493,7 @@ impl ShaderProgram {
                 "iMouse",
                 "iDate",
                 "iChannelResolution[0]",
+                "iFrameRate",
             ]
             .map(|n| gl.get_uniform_location(program, n));
             let face_loc =
@@ -512,7 +550,7 @@ impl ShaderProgram {
 
     /// uniform とチャンネルを設定し、描く準備をする。
     unsafe fn set_up(&self, gl: &glow::Context, u: &Uniforms, channels: &Bindings) {
-        let [res, time, dt, frame, mouse, date, channel_res] = &self.loc;
+        let [res, time, dt, frame, mouse, date, channel_res, frame_rate] = &self.loc;
         unsafe {
             gl.use_program(Some(self.program));
             gl.uniform_3_f32(
@@ -523,6 +561,7 @@ impl ShaderProgram {
             );
             gl.uniform_1_f32(time.as_ref(), u.time);
             gl.uniform_1_f32(dt.as_ref(), u.time_delta);
+            gl.uniform_1_f32(frame_rate.as_ref(), u.frame_rate);
             gl.uniform_1_i32(frame.as_ref(), u.frame);
             let [mx, my, mz, mw] = u.mouse;
             gl.uniform_4_f32(mouse.as_ref(), mx, my, mz, mw);
@@ -732,7 +771,8 @@ mod tests {
 
     #[test]
     fn prefix_without_noise_is_unchanged() {
-        // ノイズを足す前（#70 より前）の前置き。ノイズを使わない壁紙では同じ文字列にする。
+        // ノイズを足す前（#70 より前）の前置きに、iFrameRate（#87）を足したもの。ノイズを使わない壁紙では
+        // 同じ文字列にする。
         const BEFORE: &str = "#version 300 es
 precision highp float;
 precision highp int;
@@ -740,6 +780,7 @@ precision highp sampler2D;
 uniform vec3 iResolution;
 uniform float iTime;
 uniform float iTimeDelta;
+uniform float iFrameRate;
 uniform int iFrame;
 uniform vec4 iMouse;
 uniform vec4 iDate;
@@ -895,6 +936,7 @@ void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel1, vec3(p, 1.0)); }
             frame: 0,
             mouse: [0.0; 4],
             date: [0.0; 4],
+            frame_rate: 60.0,
         };
         let out = crate::gpu_test::render(&gl, (w, h), || program.draw(&gl, &u, &bindings));
         crate::gpu_test::assert_unwrapped(&gl, &out, &rgba, (w, h));
@@ -951,5 +993,111 @@ void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel1, vec3(p, 1.0)); }
             mouse_to_buffer_px((960, 540), (1920, 1080), [0.0; 4]),
             [0.0; 4]
         );
+    }
+
+    #[test]
+    fn frame_rate_starts_at_target_fps() {
+        let mut r = FrameRate::new(30.0);
+        let t0 = Instant::now();
+        assert_eq!(r.tick(t0), 30.0);
+        assert_eq!(r.tick(t0 + Duration::from_millis(100)), 30.0);
+        // ちょうど 500 ms では更新しない（超えたら更新する）。
+        assert_eq!(r.tick(t0 + Duration::from_millis(500)), 30.0);
+    }
+
+    #[test]
+    fn frame_rate_counts_frames_in_each_window() {
+        let mut r = FrameRate::new(60.0);
+        let t0 = Instant::now();
+        // 10 ms ごとに描く。最初のフレームも数えるので、t0 から 510 ms で 52 フレーム。
+        for i in 0..51 {
+            assert_eq!(r.tick(t0 + Duration::from_millis(i * 10)), 60.0);
+        }
+        let v = r.tick(t0 + Duration::from_millis(510));
+        assert!((v - 52.0 / 0.51).abs() < 1e-3, "{v}");
+        // 次の窓は更新したフレームから数え直す。20 ms ごとに 26 フレームで 520 ms。
+        for i in 1..26 {
+            assert_eq!(r.tick(t0 + Duration::from_millis(510 + i * 20)), v);
+        }
+        let w = r.tick(t0 + Duration::from_millis(510 + 26 * 20));
+        assert!((w - 50.0).abs() < 1e-3, "{w}");
+    }
+
+    #[test]
+    fn frame_rate_with_long_frame_period_updates_every_frame() {
+        // --fps 1: 周期が 500 ms を超えるので毎フレーム更新し、値は 1 / 間隔になる。
+        let mut r = FrameRate::new(1.0);
+        let t0 = Instant::now();
+        assert_eq!(r.tick(t0), 1.0);
+        let v = r.tick(t0 + Duration::from_millis(1000));
+        assert!((v - 2.0).abs() < 1e-6, "{v}");
+        let v = r.tick(t0 + Duration::from_millis(2000));
+        assert!((v - 1.0).abs() < 1e-6, "{v}");
+    }
+
+    #[test]
+    fn frame_rate_includes_time_without_frames() {
+        // 出力が隠れて 10 秒描かなかったら、再開した後の最初の更新はその時間を含めた値になる。
+        let mut r = FrameRate::new(60.0);
+        let t0 = Instant::now();
+        r.tick(t0);
+        r.tick(t0 + Duration::from_millis(10));
+        let v = r.tick(t0 + Duration::from_secs(10));
+        assert!((v - 0.3).abs() < 1e-6, "{v}");
+    }
+
+    /// `iFrameRate` を使うシェーダーには `Uniforms::frame_rate` が渡り、使わないシェーダーでは
+    /// uniform の場所がない（値を設定しない）。
+    #[test]
+    fn frame_rate_reaches_the_shader() {
+        let Some((_egl, gl)) = crate::gpu_test::context() else {
+            eprintln!("skipped: no surfaceless EGL display");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kagegami-framerate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("uses.glsl"),
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(iFrameRate / 255.0, iTimeDelta, 0.0, 1.0); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("unused.glsl"),
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(iTimeDelta, 0.0, 0.0, 1.0); }\n",
+        )
+        .unwrap();
+        let draw = |name: &str, frame_rate: f32| {
+            let source = Source::open(&dir.join(name)).unwrap();
+            let files = ShaderFiles::read(&source, source.entry(), &mut vec![]).unwrap();
+            let program = ShaderProgram::new(
+                &gl,
+                None,
+                &files.image.src,
+                PassKind::Image,
+                files.image.channel_dims(),
+            )
+            .unwrap();
+            let images = ShaderImages::load(&gl, &source, &files).unwrap();
+            let bindings = Bindings::images(&images.image);
+            let u = Uniforms {
+                resolution: (4, 4),
+                time: 0.0,
+                time_delta: 0.5,
+                frame: 0,
+                mouse: [0.0; 4],
+                date: [0.0; 4],
+                frame_rate,
+            };
+            let has_loc = program.loc[7].is_some();
+            let out = crate::gpu_test::render(&gl, (4, 4), || program.draw(&gl, &u, &bindings));
+            program.delete(&gl);
+            images.delete(&gl);
+            (has_loc, out[..4].to_vec())
+        };
+        assert_eq!(draw("uses.glsl", 144.0), (true, vec![144, 128, 0, 255]));
+        assert_eq!(draw("uses.glsl", 30.0), (true, vec![30, 128, 0, 255]));
+        assert_eq!(draw("unused.glsl", 144.0), (false, vec![128, 0, 0, 255]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

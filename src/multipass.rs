@@ -48,6 +48,15 @@ impl PassFile {
         ch
     }
 
+    /// 音のスペクトルと波形を渡すチャンネル（#81）。
+    pub fn audio_channels(&self) -> [bool; 4] {
+        let mut ch = [false; 4];
+        for r in &self.header.audio_refs {
+            ch[r.channel] = true;
+        }
+        ch
+    }
+
     pub fn images(&self) -> &[ImageSpec] {
         &self.header.images
     }
@@ -244,6 +253,11 @@ impl ShaderFiles {
         self.passes().any(|p| !p.header.keyboard_refs.is_empty())
     }
 
+    /// どれかのパスが音を読むか（#81）。
+    pub fn uses_audio(&self) -> bool {
+        self.passes().any(|p| !p.header.audio_refs.is_empty())
+    }
+
     pub fn has_buffers(&self) -> bool {
         self.buffers.iter().any(Option::is_some)
     }
@@ -385,6 +399,22 @@ mod tests {
         assert!(!f.has_buffers());
         assert!(!f.filters_buffers());
         assert!(f.common.is_none());
+    }
+
+    #[test]
+    fn audio_in_any_pass_uses_audio() {
+        let d = Dir::new("audio");
+        d.write("a.glsl", &format!("// @iChannel1 audio\n{MAIN}"));
+        let image = d.write("main.glsl", &format!("// @bufferA a.glsl\n{MAIN}"));
+        let f = read(&image, &mut vec![]).unwrap();
+        assert!(f.uses_audio());
+        assert_eq!(f.image.audio_channels(), [false; 4]);
+        assert_eq!(
+            f.buffers[0].as_ref().unwrap().audio_channels(),
+            [false, true, false, false]
+        );
+        let single = d.write("single.glsl", MAIN);
+        assert!(!read(&single, &mut vec![]).unwrap().uses_audio());
     }
 
     #[test]
