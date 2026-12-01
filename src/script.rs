@@ -871,13 +871,20 @@ mod tests {
     /// 暴走してメモリーを増やし続ける壁紙は、上限（1 GiB）で止まる（#120）。
     #[test]
     fn lua_memory_is_limited() {
+        // 1 フレームに 64 MiB の文字列を 1 つ足す。中身を毎回変えて、同じ文字列として共有されないようにする。
         let s = run(r#"t = {}
-function update() t[#t + 1] = string.rep("x", 256 * 1024 * 1024, tostring(#t)) end"#)
+function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1024) end"#)
         .unwrap();
-        // 256 MiB ずつ 6 フレーム（1.5 GiB）増やす前に止まる。
-        let err = (0..6)
+        // 10 フレーム（640 MiB）までは上限に届かない。
+        for i in 0..10 {
+            if let Err(e) = s.frame(1.0 / 60.0) {
+                panic!("frame {i}: {e}");
+            }
+        }
+        // 20 フレーム（1.25 GiB）になる前に止まる。
+        let err = (10..20)
             .find_map(|_| s.frame(1.0 / 60.0).err())
-            .expect("no error up to 1.5 GiB");
+            .expect("no error up to 1.25 GiB");
         assert!(err.contains("not enough memory"), "{err}");
         assert!(s.used_memory() <= MEMORY_LIMIT, "{}", s.used_memory());
     }
