@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: kagegami [-h] [-V] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
+pub const USAGE: &str = "usage: kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
 
 /// `--scale` で受け付ける範囲。
 pub const SCALE_MIN: f64 = 0.25;
@@ -62,7 +62,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, Str
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(ParseResult::Help),
-            "-V" | "--version" => return Ok(ParseResult::Version),
+            "-v" | "--version" => return Ok(ParseResult::Version),
             "-p" | "--perf" => perf = true,
             "-o" | "--output" => {
                 let v = iter.next().ok_or(format!("{arg} requires a value"))?;
@@ -137,9 +137,10 @@ mod tests {
 
     #[test]
     fn version_flag_wins_over_other_args() {
-        assert_eq!(p(&["-V"]), Ok(ParseResult::Version));
+        assert_eq!(p(&["-v"]), Ok(ParseResult::Version));
         assert_eq!(p(&["--version"]), Ok(ParseResult::Version));
         assert_eq!(p(&["a.lua", "--version"]), Ok(ParseResult::Version));
+        assert!(p(&["-V", "a.lua"]).is_err());
         assert_eq!(VERSION, format!("kagegami {}", env!("CARGO_PKG_VERSION")));
     }
 

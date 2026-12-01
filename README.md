@@ -21,7 +21,7 @@ cp target/release/kagegami ~/.local/bin/
 ## 使い方
 
 ```sh
-kagegami [-h] [-V] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
+kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
 ```
 
 - 拡張子が `.glsl` か `.frag` のファイルは GLSL の壁紙、それ以外は Lua の壁紙として読む
@@ -33,7 +33,7 @@ kagegami [-h] [-V] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ove
 - `-l`, `--layer`: 描画するレイヤー（既定 `background`）
 - `-p`, `--perf`: 壁紙の負荷を標準エラー出力に 1 秒ごとに出す
 - `-h`, `--help`: 使い方を出して終了する
-- `-V`, `--version`: 版（`kagegami 0.1.0` など）を出して終了する
+- `-v`, `--version`: 版（`kagegami 0.1.0` など）を出して終了する
 - 壁紙のファイルを保存すると、自動で読み直す。壁紙が使う画像（Lua の `@image`、GLSL の `@iChannel`）や、GLSL のバッファー・Common のファイル（`@bufferA`〜`@bufferD`・`@common`）を保存したときも読み直す
 
 例:
