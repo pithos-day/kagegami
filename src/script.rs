@@ -51,7 +51,7 @@ pub struct Segment {
 }
 
 /// 図形の頂点の列（`batch.vertices`）を縮める条件（#108）。図形の多いフレームの後に、一時的に増えた
-/// 領域を戻す。値は #138 で測って決める。
+/// 領域を戻す。値は #138 で測って決めた（下限 1 万図形分・倍率 4・5 秒）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShrinkPolicy {
     /// capacity（頂点数）がこれ以下なら縮めない。縮めるのもこの大きさまで。
