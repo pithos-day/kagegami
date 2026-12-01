@@ -11,7 +11,7 @@
 //! 壁紙 1 つの読み込み（`begin_load` から次の `begin_load` か `reload` まで）で数える量（#121）:
 //!
 //! - zip から展開した量。同じファイルも読むたびに数える
-//! - デコードした画像の画素（RGBA のバイト数）。ファイルの種類によらず、上限（`DECODE_LIMIT`）を置く
+//! - デコードした画像の画素（RGBA のバイト数）。ファイルの種類によらず、上限（`--memory`、既定 1 GiB）を置く
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -27,9 +27,6 @@ pub const ZIP_EXTRACT_LIMIT: u64 = 256 * 1024 * 1024;
 /// zip でない壁紙で、ディスクから読むファイル 1 つの大きさの上限（#122）。
 pub const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// 壁紙 1 つでデコードする画像の、RGBA のバイト数の合計の上限（#121）。16384×16384 の画像 1 枚分。
-pub const DECODE_LIMIT: u64 = 1024 * 1024 * 1024;
-
 const MIB: u64 = 1024 * 1024;
 
 pub struct Source {
@@ -41,6 +38,9 @@ pub struct Source {
     zip: Option<Zip>,
     /// この読み込みでデコードした画像の、RGBA のバイト数の合計。
     decoded: Mutex<u64>,
+    /// 壁紙 1 つでデコードする画像の、RGBA のバイト数の合計の上限（#121）。None は上限なし。
+    /// `--memory` で変える（#132）。既定は 16384×16384 の画像 1 枚分。
+    decode_limit: Option<u64>,
 }
 
 struct Zip {
@@ -147,6 +147,7 @@ impl Source {
                 entry,
                 zip: None,
                 decoded: Mutex::new(0),
+                decode_limit: Some(crate::cli::DEFAULT_MEMORY_LIMIT),
             });
         }
         if is_zip_path(arg) {
@@ -158,6 +159,7 @@ impl Source {
                 entry: arg.join(name),
                 zip: Some(zip),
                 decoded: Mutex::new(0),
+                decode_limit: Some(crate::cli::DEFAULT_MEMORY_LIMIT),
             });
         }
         check_readable(arg)?;
@@ -166,6 +168,7 @@ impl Source {
             entry: arg.to_path_buf(),
             zip: None,
             decoded: Mutex::new(0),
+            decode_limit: Some(crate::cli::DEFAULT_MEMORY_LIMIT),
         })
     }
 
@@ -177,7 +180,14 @@ impl Source {
             entry: PathBuf::new(),
             zip: None,
             decoded: Mutex::new(0),
+            decode_limit: Some(crate::cli::DEFAULT_MEMORY_LIMIT),
         }
+    }
+
+    /// デコードした画素の合計の上限を変える。None は上限なし（`--memory`、#132）。
+    pub fn with_decode_limit(mut self, limit: Option<u64>) -> Self {
+        self.decode_limit = limit;
+        self
     }
 
     /// 入口のファイル。
@@ -214,12 +224,14 @@ impl Source {
         let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
         let mut decoded = lock(&self.decoded);
         let total = decoded.saturating_add(bytes);
-        if total > DECODE_LIMIT {
+        if let Some(limit) = self.decode_limit
+            && total > limit
+        {
             return Err(format!(
                 "the wallpaper's images are {} MiB when decoded (max {} MiB). \
                  Use fewer or smaller images",
                 total.div_ceil(MIB),
-                DECODE_LIMIT / MIB
+                limit / MIB
             ));
         }
         *decoded = total;
@@ -585,6 +597,27 @@ pub mod tests {
         s.reload();
         s.reserve_pixels(16384, 16384).unwrap();
         assert!(s.reserve_pixels(u32::MAX, u32::MAX).is_err());
+    }
+
+    /// `--memory` でデコードした画素の上限を変えられる（#132）。
+    #[test]
+    fn decode_limit_follows_the_option() {
+        let d = Dir::new("pixels-option");
+        let main = d.write("main.lua", b"");
+        // 64 MiB は 4096×4096 の画像 1 枚分。
+        let s = Source::open(&main)
+            .unwrap()
+            .with_decode_limit(Some(64 << 20));
+        s.reserve_pixels(4096, 4096).unwrap();
+        assert_eq!(
+            s.reserve_pixels(1, 1).unwrap_err(),
+            "the wallpaper's images are 65 MiB when decoded (max 64 MiB). Use fewer or smaller images"
+        );
+        // None は上限なし。
+        let s = Source::open(&main).unwrap().with_decode_limit(None);
+        s.reserve_pixels(16384, 16384).unwrap();
+        s.reserve_pixels(16384, 16384).unwrap();
+        s.reserve_pixels(u32::MAX, u32::MAX).unwrap();
     }
 
     #[test]
