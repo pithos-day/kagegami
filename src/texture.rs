@@ -227,8 +227,8 @@ const float PI = 3.14159265358979;
 "
 );
 
-/// `upload_cubemap` で、キューブマップに描くためだけに作り、成功しても失敗しても最後に消すもの。
-/// 作っていないものは None。
+/// `upload_cubemap` で作るもの。作っていないものは None。
+/// キューブマップ（`cube`）は成功したら返すので、`delete` の前に None にする。ほかは成功しても失敗しても最後に消す。
 struct CubemapWork {
     /// 正距円筒図法からキューブマップの面に描くプログラム。
     program: glow::Program,
@@ -238,10 +238,12 @@ struct CubemapWork {
     fbo: Option<glow::Framebuffer>,
     /// 全画面の三角形を描く VAO。
     vao: Option<glow::VertexArray>,
+    /// 作るキューブマップ。
+    cube: Option<glow::Texture>,
 }
 
 impl CubemapWork {
-    /// 作ったものをすべて消す。消す順は元の画像 → framebuffer → VAO → プログラム。
+    /// 作ったものをすべて消す。消す順は元の画像 → framebuffer → VAO → プログラム → キューブマップ。
     fn delete(self, gl: &glow::Context) {
         unsafe {
             if let Some(t) = self.src {
@@ -254,6 +256,9 @@ impl CubemapWork {
                 gl.delete_vertex_array(v);
             }
             gl.delete_program(self.program);
+            if let Some(c) = self.cube {
+                gl.delete_texture(c);
+            }
         }
     }
 }
@@ -286,8 +291,8 @@ pub fn upload_cubemap(
             src: None,
             fbo: None,
             vao: None,
+            cube: None,
         };
-        let mut cube = None;
         let result = (|| -> Result<glow::Texture, String> {
             // 元の画像。経度の方向は端がつながるので repeat、緯度の方向は clamp にする。
             let src = gl.create_texture()?;
@@ -324,7 +329,7 @@ pub fn upload_cubemap(
             );
 
             let tex = gl.create_texture()?;
-            cube = Some(tex);
+            work.cube = Some(tex);
             gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(tex));
             for i in 0..6 {
                 gl.tex_image_2d(
@@ -392,16 +397,11 @@ pub fn upload_cubemap(
         if blend {
             gl.enable(glow::BLEND);
         }
+        if result.is_ok() {
+            work.cube = None;
+        }
         work.delete(gl);
-        let cube = match result {
-            Ok(c) => c,
-            Err(e) => {
-                if let Some(c) = cube {
-                    gl.delete_texture(c);
-                }
-                return Err(e);
-            }
-        };
+        let cube = result?;
         gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(cube));
         set_sampler(gl, glow::TEXTURE_CUBE_MAP, sampler);
         gl.bind_texture(glow::TEXTURE_CUBE_MAP, None);
