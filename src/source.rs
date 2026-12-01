@@ -1,7 +1,8 @@
 //! 壁紙のファイルの在りか（#60）。kagegami に渡したパスが、ファイル・ディレクトリ・zip ファイルの
 //! どれでも、壁紙のファイルと、そこから指定されたファイル（バッファー・Common・画像）を同じ形で読む。
 //!
-//! - ファイル: そのファイルが入口。指定されたファイルはディスクから読む
+//! - ファイル: そのファイルが入口。指定されたファイルはディスクから読む。読むのは普通のファイルだけで、
+//!   1 つ `FILE_LIMIT` まで（#122）。デバイスファイル・FIFO・ディレクトリはエラーにする
 //! - ディレクトリ: 直下の `main.glsl`・`main.frag`・`main.lua` のどれか 1 つが入口
 //! - zip ファイル: 直下の入口を探し、なければ、直下がディレクトリ 1 つだけのときその中を探す。
 //!   zip の中のファイルは `<zip のパス>/<zip の中のパス>` というパスで表し、zip の外は読まない。
@@ -22,6 +23,9 @@ pub const ENTRY_NAMES: [&str; 3] = ["main.glsl", "main.frag", "main.lua"];
 
 /// zip から展開するファイルの、展開した後のサイズの合計の上限。
 pub const ZIP_EXTRACT_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// zip でない壁紙で、ディスクから読むファイル 1 つの大きさの上限（#122）。
+pub const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// 壁紙 1 つでデコードする画像の、RGBA のバイト数の合計の上限（#121）。16384×16384 の画像 1 枚分。
 pub const DECODE_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -249,7 +253,7 @@ impl Source {
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         let Some(zip) = &self.zip else {
-            return std::fs::read(path).map_err(|e| fail(e.to_string()));
+            return read_regular_file(path, FILE_LIMIT).map_err(fail);
         };
         let archive = zip.archive.as_ref().map_err(Clone::clone)?;
         let name = self
@@ -308,10 +312,50 @@ fn lock(m: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 /// 起動時に読めないのはパスの打ち間違いがほとんどなので、Wayland に接続する前に終了する。
 /// 実行中に消えた場合は保存の途中とみなして待つ（`watcher` を参照）。
 fn check_readable(path: &Path) -> Result<(), String> {
-    // ディレクトリも File::open では開けてしまうので、読んで確かめる。
-    std::fs::read(path)
+    read_regular_file(path, FILE_LIMIT)
         .map(|_| ())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 普通のファイルを、大きさが `limit` までなら読む（#122）。
+/// 書き手のいない FIFO の open で止まらないよう `O_NONBLOCK` で開き、種類は開いたファイルで確かめる。
+/// 普通のファイルの読み込みは `O_NONBLOCK` の影響を受けない。
+fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    let too_big = |len: u64| {
+        format!(
+            "the file is {} MiB (max {} MiB per file)",
+            len.div_ceil(MIB),
+            limit / MIB
+        )
+    };
+    if meta.len() > limit {
+        return Err(too_big(meta.len()));
+    }
+    // 読んでいる間に大きくなったファイルも、上限の 1 バイト先までで止める。
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > limit {
+        return Err(format!(
+            "the file is over {} MiB (max {} MiB per file)",
+            limit / MIB,
+            limit / MIB
+        ));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
