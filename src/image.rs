@@ -414,6 +414,59 @@ mod tests {
         assert!(e.starts_with("JPEG:"), "{e}");
     }
 
+    /// 画素がほとんどない PNG。縦横を読むところまでは進み、画素のデコードでエラーになる。
+    fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        // 8 ビットの RGBA、圧縮・フィルター・インターレースは 0。
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&[0; 16], 6),
+        );
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn decoded_pixels_of_a_wallpaper_are_limited_before_decoding() {
+        // #121: 4096×4096 の RGBA は 64 MiB。16 枚で上限（1 GiB）ちょうど。
+        let d = crate::source::tests::Dir::new("pixel-limit");
+        let big = d.write("big.png", &png_header_only(4096, 4096));
+        let source = crate::source::Source::disk();
+        for _ in 0..16 {
+            // 上限の内なので、画素のデコードまで進んでエラーになる。
+            let e = load(&source, &big, 16384).unwrap_err();
+            assert!(e.contains(": PNG: "), "{e}");
+        }
+        // 同じファイルでも数える。上限を超えたら、画素をデコードする前に止める。超えた分は数えない。
+        let e = load(&source, &big, 16384).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "{}: the wallpaper's images are 1088 MiB when decoded (max 1024 MiB). \
+                 Use fewer or smaller images",
+                big.display()
+            )
+        );
+        // JPEG も同じ（512×512 は 1 MiB）。
+        let e = load(&source, Path::new("examples/images/plasma.jpg"), 16384).unwrap_err();
+        assert!(
+            e.contains("the wallpaper's images are 1025 MiB when decoded (max 1024 MiB)"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn missing_file_names_the_path() {
         let e = load(

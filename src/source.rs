@@ -456,8 +456,14 @@ pub mod tests {
                 .unwrap_err()
                 .contains("size does not match")
         );
-        // 同じファイルを 2 回読んでも 1 回と数える（出力ごとに読むため）。
-        assert!(!s.read(&p("a.png")).unwrap_err().contains("max 256 MiB"));
+        // 同じファイルも、読むたびに数える（#121。上限を超えた分は数えない）。
+        let e = s.read(&p("a.png")).unwrap_err();
+        assert!(
+            e.contains(
+                "w.zip: the wallpaper's files are 401 MiB when extracted (max 256 MiB, at a.png)"
+            ),
+            "{e}"
+        );
         let e = s.read(&p("b.png")).unwrap_err();
         assert!(
             e.contains("w.zip: the wallpaper's files are 301 MiB when extracted (max 256 MiB, at b.png). Extract the zip and pass the directory instead"),
