@@ -1,7 +1,8 @@
 //! 壁紙のファイルの在りか（#60）。kagegami に渡したパスが、ファイル・ディレクトリ・zip ファイルの
 //! どれでも、壁紙のファイルと、そこから指定されたファイル（バッファー・Common・画像）を同じ形で読む。
 //!
-//! - ファイル: そのファイルが入口。指定されたファイルはディスクから読む
+//! - ファイル: そのファイルが入口。指定されたファイルはディスクから読む。読むのは普通のファイルだけで、
+//!   1 つ `FILE_LIMIT` まで（#122）。デバイスファイル・FIFO・ディレクトリはエラーにする
 //! - ディレクトリ: 直下の `main.glsl`・`main.frag`・`main.lua` のどれか 1 つが入口
 //! - zip ファイル: 直下の入口を探し、なければ、直下がディレクトリ 1 つだけのときその中を探す。
 //!   zip の中のファイルは `<zip のパス>/<zip の中のパス>` というパスで表し、zip の外は読まない。
@@ -22,6 +23,9 @@ pub const ENTRY_NAMES: [&str; 3] = ["main.glsl", "main.frag", "main.lua"];
 
 /// zip から展開するファイルの、展開した後のサイズの合計の上限。
 pub const ZIP_EXTRACT_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// zip でない壁紙で、ディスクから読むファイル 1 つの大きさの上限（#122）。
+pub const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// 壁紙 1 つでデコードする画像の、RGBA のバイト数の合計の上限（#121）。16384×16384 の画像 1 枚分。
 pub const DECODE_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -249,7 +253,7 @@ impl Source {
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         let Some(zip) = &self.zip else {
-            return std::fs::read(path).map_err(|e| fail(e.to_string()));
+            return read_regular_file(path, FILE_LIMIT).map_err(fail);
         };
         let archive = zip.archive.as_ref().map_err(Clone::clone)?;
         let name = self
@@ -308,10 +312,50 @@ fn lock(m: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 /// 起動時に読めないのはパスの打ち間違いがほとんどなので、Wayland に接続する前に終了する。
 /// 実行中に消えた場合は保存の途中とみなして待つ（`watcher` を参照）。
 fn check_readable(path: &Path) -> Result<(), String> {
-    // ディレクトリも File::open では開けてしまうので、読んで確かめる。
-    std::fs::read(path)
+    read_regular_file(path, FILE_LIMIT)
         .map(|_| ())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 普通のファイルを、大きさが `limit` までなら読む（#122）。
+/// 書き手のいない FIFO の open で止まらないよう `O_NONBLOCK` で開き、種類は開いたファイルで確かめる。
+/// 普通のファイルの読み込みは `O_NONBLOCK` の影響を受けない。
+fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    let too_big = |len: u64| {
+        format!(
+            "the file is {} MiB (max {} MiB per file)",
+            len.div_ceil(MIB),
+            limit / MIB
+        )
+    };
+    if meta.len() > limit {
+        return Err(too_big(meta.len()));
+    }
+    // 読んでいる間に大きくなったファイルも、上限の 1 バイト先までで止める。
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > limit {
+        return Err(format!(
+            "the file is over {} MiB (max {} MiB per file)",
+            limit / MIB,
+            limit / MIB
+        ));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -569,5 +613,88 @@ pub mod tests {
                 .unwrap_err()
                 .contains("w.zip: not a zip file")
         );
+    }
+
+    /// `f` を別のスレッドで動かし、2 秒で戻らなければ失敗にする（FIFO の読み込みで止まるのを、
+    /// テストが止まらずに失敗として見るため）。
+    fn within_2s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("did not return within 2 seconds")
+    }
+
+    #[test]
+    fn device_files_are_not_read() {
+        // 終わらないデバイスファイルを、メモリーを使い切るまで読まない（#122）。
+        let e = within_2s(|| Source::disk().read(Path::new("/dev/zero")).err()).unwrap();
+        assert_eq!(e, "/dev/zero: not a regular file");
+        let e = within_2s(|| Source::open(Path::new("/dev/zero")).err()).unwrap();
+        assert_eq!(e, "/dev/zero: not a regular file");
+    }
+
+    #[test]
+    fn fifos_are_not_read() {
+        // 書き手がいない FIFO でも止まらずにエラーにする（#122）。
+        let d = Dir::new("fifo");
+        let fifo = d.0.join("fifo.png");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let want = format!("{}: not a regular file", fifo.display());
+        let p = fifo.clone();
+        let e = within_2s(move || Source::disk().read(&p).err()).unwrap();
+        assert_eq!(e, want);
+        let p = fifo.clone();
+        let e = within_2s(move || Source::open(&p).err()).unwrap();
+        assert_eq!(e, want);
+    }
+
+    #[test]
+    fn directories_are_not_read() {
+        let d = Dir::new("read-dir");
+        let e = Source::disk().read(&d.0).err().unwrap();
+        assert_eq!(e, format!("{}: not a regular file", d.0.display()));
+    }
+
+    #[test]
+    fn regular_files_are_up_to_256_mib() {
+        const LIMIT: u64 = 256 * 1024 * 1024;
+        let d = Dir::new("big");
+        // 疎なファイルで作るので、ディスクは使わない。
+        let p = d.0.join("big.png");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(LIMIT).unwrap();
+        assert_eq!(Source::disk().read(&p).unwrap().len() as u64, LIMIT);
+        f.set_len(LIMIT + 1).unwrap();
+        let want = format!(
+            "{}: the file is 257 MiB (max 256 MiB per file)",
+            p.display()
+        );
+        assert_eq!(Source::disk().read(&p).err().unwrap(), want);
+        assert_eq!(Source::open(&p).err().unwrap(), want);
+    }
+
+    #[test]
+    fn symlinks_to_regular_files_are_read() {
+        let d = Dir::new("symlink");
+        let target = d.write("a.png", b"png");
+        let link = d.0.join("b.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(Source::disk().read(&link).unwrap(), b"png");
+        let dir_link = d.0.join("dir");
+        std::os::unix::fs::symlink(&d.0, &dir_link).unwrap();
+        let e = Source::disk().read(&dir_link).err().unwrap();
+        assert_eq!(e, format!("{}: not a regular file", dir_link.display()));
+    }
+
+    #[test]
+    fn files_longer_than_their_reported_size_stop_at_the_limit() {
+        // procfs のファイルは大きさが 0 と報告される。読んだ量で上限を確かめる。
+        let p = Path::new("/proc/self/maps");
+        assert_eq!(std::fs::metadata(p).unwrap().len(), 0);
+        let e = read_regular_file(p, 16).err().unwrap();
+        assert!(e.starts_with("the file is over "), "{e}");
     }
 }
