@@ -416,6 +416,29 @@ pub fn black(gl: &glow::Context) -> Result<Texture, String> {
 /// キーボードの入力のテクスチャー（#69）。Shadertoy と同じ R8 の 256×3 で、nearest・clamp で読む。
 pub fn keyboard(gl: &glow::Context) -> Result<Texture, String> {
     use crate::keyboard::{TEXTURE_HEIGHT, TEXTURE_WIDTH};
+    input_texture(
+        gl,
+        TEXTURE_WIDTH,
+        TEXTURE_HEIGHT,
+        glow::NEAREST,
+        &[0u8; TEXTURE_WIDTH * TEXTURE_HEIGHT],
+    )
+}
+
+/// 音のスペクトルと波形のテクスチャー（#81）。Shadertoy と同じ R8 の 512×2 で、linear・clamp で読む。
+pub fn audio(gl: &glow::Context) -> Result<Texture, String> {
+    use crate::audio::{HEIGHT, SILENT, WIDTH};
+    input_texture(gl, WIDTH, HEIGHT, glow::LINEAR, &SILENT)
+}
+
+/// 毎フレーム書き換える、R8 のテクスチャー（ミップマップなし・clamp）。
+fn input_texture(
+    gl: &glow::Context,
+    width: usize,
+    height: usize,
+    filter: u32,
+    data: &[u8],
+) -> Result<Texture, String> {
     unsafe {
         let tex = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -424,16 +447,16 @@ pub fn keyboard(gl: &glow::Context) -> Result<Texture, String> {
             glow::TEXTURE_2D,
             0,
             glow::R8 as i32,
-            TEXTURE_WIDTH as i32,
-            TEXTURE_HEIGHT as i32,
+            width as i32,
+            height as i32,
             0,
             glow::RED,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&[0u8; TEXTURE_WIDTH * TEXTURE_HEIGHT])),
+            glow::PixelUnpackData::Slice(Some(data)),
         );
         for (p, v) in [
-            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
-            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+            (glow::TEXTURE_MIN_FILTER, filter),
+            (glow::TEXTURE_MAG_FILTER, filter),
             (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
             (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
         ] {
@@ -443,15 +466,15 @@ pub fn keyboard(gl: &glow::Context) -> Result<Texture, String> {
         Ok(Texture {
             tex,
             target: glow::TEXTURE_2D,
-            width: TEXTURE_WIDTH as u32,
-            height: TEXTURE_HEIGHT as u32,
+            width: width as u32,
+            height: height as u32,
             depth: 1,
         })
     }
 }
 
-/// キーボードの入力のテクスチャーを、`keyboard::Keys::texture` の中身にする。
-pub fn update_keyboard(gl: &glow::Context, t: &Texture, data: &[u8]) {
+/// キーボード（`keyboard::Keys::texture`）や音（`audio::Frame`）のテクスチャーの中身を書き換える。
+pub fn update_input(gl: &glow::Context, t: &Texture, data: &[u8]) {
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
