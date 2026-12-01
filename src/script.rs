@@ -402,6 +402,12 @@ fn install_prelude(
         "circle",
         "line",
         "rect",
+        "ellipse",
+        "arc",
+        "triangle",
+        "polygon",
+        "gradient",
+        "radial",
         "image",
         "subimage",
         "imagesize",
@@ -1019,6 +1025,15 @@ mod tests {
                 line(5, 5, 5, 5, 4)
                 rect(100, 50, 30, 10, 0.7)
                 rect(100, 50, -20, 10, -1.2)
+                ellipse(200, 100, 40, 15)
+                ellipse(200, 100, 40, 15, 0.4)
+                arc(300, 200, 50, 0.3, 1.2, 4)
+                arc(300, 200, 50, 2, -2.5)
+                arc(300, 200, 30, 1, 7, 2)
+                triangle(10, 10, 60, 20, 30, 70)
+                triangle(10, 10, 30, 70, 60, 20)
+                polygon(400, 300, 450, 310, 470, 360, 430, 400, 390, 350)
+                polygon(0, 0, 100, 0, 100, 0.00001, 100, 100, 0, 100)
             end
         "#)
         .unwrap();
@@ -1033,15 +1048,41 @@ mod tests {
         reference.line(5.0, 5.0, 5.0, 5.0, 4.0);
         reference.rotated_rect(100.0, 50.0, 30.0, 10.0, 0.7);
         reference.rotated_rect(100.0, 50.0, -20.0, 10.0, -1.2);
+        reference.ellipse(200.0, 100.0, 40.0, 15.0, 0.0);
+        reference.ellipse(200.0, 100.0, 40.0, 15.0, 0.4);
+        reference.arc(300.0, 200.0, 50.0, 0.3, 1.2, 4.0);
+        reference.arc(300.0, 200.0, 50.0, 2.0, -2.5, 1.0);
+        reference.arc(300.0, 200.0, 30.0, 1.0, 7.0, 2.0);
+        reference.polygon(&[[10.0, 10.0], [60.0, 20.0], [30.0, 70.0]]);
+        reference.polygon(&[[10.0, 10.0], [30.0, 70.0], [60.0, 20.0]]);
+        reference.polygon(&[
+            [400.0, 300.0],
+            [450.0, 310.0],
+            [470.0, 360.0],
+            [430.0, 400.0],
+            [390.0, 350.0],
+        ]);
+        reference.polygon(&[
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 0.00001],
+            [100.0, 100.0],
+            [0.0, 100.0],
+        ]);
         assert_eq!(dl.batch.vertices.len(), reference.vertices.len());
         for (a, b) in dl.batch.vertices.iter().zip(&reference.vertices) {
             let close =
                 |x: [f32; 2], y: [f32; 2]| (x[0] - y[0]).abs() < 1e-3 && (x[1] - y[1]).abs() < 1e-3;
             assert!(
-                close(a.pos, b.pos) && close(a.local, b.local) && close(a.shape, b.shape),
+                close(a.pos, b.pos)
+                    && close(a.local, b.local)
+                    && close(a.shape, b.shape)
+                    && close([a.param[0], a.param[1]], [b.param[0], b.param[1]])
+                    && a.param[2..] == [0.0, 0.0],
                 "{a:?} != {b:?}"
             );
             assert_eq!(a.color, b.color);
+            assert_eq!(a.color2, b.color2);
         }
     }
 
@@ -1056,10 +1097,13 @@ mod tests {
             draw("rect(1, 2, 3, 4, nil)").unwrap(),
             draw("rect(1, 2, 3, 4)").unwrap()
         );
-        // angle を渡したときは、0 でもアンチエイリアス付きの描き方（shape.x が負）になる。
+        // angle を渡したときは、0 でもアンチエイリアス付きの描き方（回転した矩形）になる。
         let v = draw("rect(1, 2, 3, 4, 0)").unwrap();
         assert_eq!(v.len(), 4);
-        assert!(v.iter().all(|v| v.shape[0] < 0.0), "{v:?}");
+        assert!(
+            v.iter().all(|v| v.param[1] == crate::render::KIND_BOX),
+            "{v:?}"
+        );
         // 大きさが 0 や NaN の回転した矩形は描かない。
         assert!(draw("rect(0, 0, 0, 5, 1)").unwrap().is_empty());
         assert!(draw("rect(0, 0, 5, 0/0, 1)").unwrap().is_empty());
@@ -1105,6 +1149,11 @@ mod tests {
             ("color", 4, "1, 1, 1, 1"),
             ("circle", 3, "1, 2, 3"),
             ("line", 5, "1, 2, 3, 4, 1"),
+            ("ellipse", 5, "1, 2, 3, 4, 0.5"),
+            ("arc", 6, "1, 2, 3, 0, 1, 2"),
+            ("triangle", 6, "0, 0, 10, 0, 0, 10"),
+            ("gradient", 8, "0, 0, 1, 1, 1, 1, 1, 1"),
+            ("radial", 7, "0, 0, 1, 1, 1, 1, 1"),
             ("clear", 3, "0, 0, 0"),
             ("blend", 1, "'add'"),
         ] {
@@ -1134,6 +1183,12 @@ mod tests {
             assert(select('#', circle(0, 0, 1)) == 0)
             assert(select('#', rect(0, 0, 1, 1)) == 0)
             assert(select('#', rect(0, 0, 1, 1, 0.5)) == 0)
+            assert(select('#', ellipse(0, 0, 1, 2)) == 0)
+            assert(select('#', arc(0, 0, 1, 0, 1)) == 0)
+            assert(select('#', triangle(0, 0, 1, 0, 0, 1)) == 0)
+            assert(select('#', polygon(0, 0, 1, 0, 0, 1)) == 0)
+            assert(select('#', gradient(0, 0, 1, 1, 1, 1, 1)) == 0)
+            assert(select('#', radial(0, 0, 1, 1, 1, 1)) == 0)
             assert(select('#', color(1, 1, 1)) == 0)
             assert(select('#', clear(0, 0, 0)) == 0)
             assert(select('#', blend("add")) == 0)
@@ -1557,3 +1612,5 @@ mod tests {
 mod bench;
 #[cfg(test)]
 mod frame_bench;
+#[cfg(test)]
+mod shapes_test;
