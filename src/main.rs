@@ -68,7 +68,7 @@ fn main() -> ExitCode {
 const WATCHDOG_LIMIT: Duration = Duration::from_secs(5);
 
 fn run(args: cli::Args) -> Result<(), String> {
-    let source = source::Source::open(&args.script)?;
+    let source = source::Source::open(&args.script)?.with_decode_limit(args.memory_limit);
     let watched = source.watched_entry();
     let conn =
         Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;

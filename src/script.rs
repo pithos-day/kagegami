@@ -17,9 +17,6 @@ use crate::render::{Batch, Blend, ImageVertex, Vertex};
 /// スクリプトの 1 回の呼び出しに許す時間。超えたらエラーにして止める。
 const LOAD_BUDGET: Duration = Duration::from_secs(2);
 pub const FRAME_BUDGET: Duration = Duration::from_millis(250);
-/// Lua のヒープの上限。暴走した壁紙がメモリーを使い切らないようにする（#120）。
-/// 頂点や画像など Rust 側で持つメモリーは数えない。
-const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 /// 時間切れを確認する間隔（命令数）。
 const HOOK_INTERVAL: u32 = 10_000;
 
@@ -530,11 +527,14 @@ impl Script {
             seed,
             screen_size,
             Rc::new(Images::default()),
+            Some(crate::cli::DEFAULT_MEMORY_LIMIT),
         )
     }
 
     /// `output` は出力の名前、`screen_size` は `screen.w`・`screen.h`（出力のピクセルサイズ）。
     /// `images` は `-- @image` で指定した画像（`Images::load` で読んだもの）。
+    /// `memory_limit` は Lua のヒープの上限（バイト、`--memory`）。暴走した壁紙がメモリーを使い切らない
+    /// ようにする（#120・#132）。None は上限なし。頂点や画像など Rust 側で持つメモリーは数えない。
     pub fn with_images(
         src: &str,
         chunk_name: &str,
@@ -542,6 +542,7 @@ impl Script {
         seed: u64,
         screen_size: (u32, u32),
         images: Rc<Images>,
+        memory_limit: Option<u64>,
     ) -> Result<Self, String> {
         // LuaJIT は jit ライブラリを開いたときに JIT コンパイラーを有効にするので、JIT も読み込む。
         // スクリプトから jit.off() などを呼べないよう、読み込んだ後にグローバルから外す。
@@ -550,8 +551,9 @@ impl Script {
         let libs =
             StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::BIT | StdLib::JIT | StdLib::FFI;
         let lua = unsafe { Lua::unsafe_new_with(libs, LuaOptions::default()) };
-        lua.set_memory_limit(MEMORY_LIMIT)
-            .map_err(|e| e.to_string())?;
+        // mlua は 0 を上限なしとして扱う。
+        let limit = memory_limit.map_or(0, |l| usize::try_from(l).unwrap_or(usize::MAX));
+        lua.set_memory_limit(limit).map_err(|e| e.to_string())?;
         let _busy = BusyGuard::new();
         let script =
             Self::setup(lua, output, seed, screen_size, images).map_err(|e| e.to_string())?;
@@ -849,7 +851,15 @@ mod tests {
             ("a", sampler, img(30, 40)),
             ("b", sampler, img(100, 50)),
         ]);
-        Script::with_images(src, "test", "TEST-1", 1, (800, 600), Rc::new(images))
+        Script::with_images(
+            src,
+            "test",
+            "TEST-1",
+            1,
+            (800, 600),
+            Rc::new(images),
+            Some(crate::cli::DEFAULT_MEMORY_LIMIT),
+        )
     }
 
     /// 1 フレーム描いて、エラーを返す（エラーにならなければ panic）。
@@ -960,7 +970,51 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
             .find_map(|_| s.frame(1.0 / 60.0).err())
             .expect("no error up to 1.25 GiB");
         assert!(err.contains("not enough memory"), "{err}");
-        assert!(s.used_memory() <= MEMORY_LIMIT, "{}", s.used_memory());
+        assert!(s.used_memory() <= 1 << 30, "{}", s.used_memory());
+    }
+
+    fn with_memory_limit(src: &str, limit: Option<u64>) -> Result<Script, String> {
+        Script::with_images(
+            src,
+            "test",
+            "TEST-1",
+            1,
+            (800, 600),
+            Rc::new(Images::default()),
+            limit,
+        )
+    }
+
+    /// `--memory` で上限を変えられる（#132）。
+    #[test]
+    fn lua_memory_limit_follows_the_option() {
+        // 256 MiB にすると、64 MiB の文字列を 2 つ（128 MiB）までは持てて、5 つ（320 MiB）になる前に止まる。
+        let s = with_memory_limit(
+            r#"t = {}
+function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1024) end"#,
+            Some(256 << 20),
+        )
+        .unwrap();
+        for i in 0..2 {
+            if let Err(e) = s.frame(1.0 / 60.0) {
+                panic!("frame {i}: {e}");
+            }
+        }
+        let err = (2..5)
+            .find_map(|_| s.frame(1.0 / 60.0).err())
+            .expect("no error up to 320 MiB");
+        assert!(err.contains("not enough memory"), "{err}");
+        assert!(s.used_memory() <= 256 << 20, "{}", s.used_memory());
+        // 付けた上限は、次に付け直したときに前の上限として返る（0 は上限なし）。
+        assert_eq!(s.lua.set_memory_limit(0).unwrap(), 256 << 20);
+        // 書ける最小の 1 MiB でも、壁紙を読み込む前の準備（prelude）は通る。
+        assert!(with_memory_limit("", Some(1 << 20)).is_ok());
+        let s = with_memory_limit("", Some(3 << 30)).unwrap();
+        assert_eq!(s.lua.set_memory_limit(0).unwrap(), 3 << 30);
+        let s = with_memory_limit("", None).unwrap();
+        assert_eq!(s.lua.set_memory_limit(0).unwrap(), 0);
+        let s = run("").unwrap();
+        assert_eq!(s.lua.set_memory_limit(0).unwrap(), 1 << 30);
     }
 
     #[test]
@@ -1237,8 +1291,16 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
                     .unwrap_or_else(|e| panic!("{name}:{e}"));
                 let images = Images::load(&crate::source::Source::disk(), &specs.images, &path)
                     .unwrap_or_else(|e| panic!("{name} の画像を読めない: {e}"));
-                let s = Script::with_images(&src, &name, "A", 1, (1920, 1080), Rc::new(images))
-                    .unwrap_or_else(|e| panic!("{name} を読み込めない: {e}"));
+                let s = Script::with_images(
+                    &src,
+                    &name,
+                    "A",
+                    1,
+                    (1920, 1080),
+                    Rc::new(images),
+                    Some(crate::cli::DEFAULT_MEMORY_LIMIT),
+                )
+                .unwrap_or_else(|e| panic!("{name} を読み込めない: {e}"));
                 if let Err(e) = s.frame(1.0 / 60.0) {
                     panic!("{name} の 1 フレーム目でエラーになる: {e}");
                 }

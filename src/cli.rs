@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
+pub const USAGE: &str = "usage: kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
 
 /// `--scale` で受け付ける範囲。
 pub const SCALE_MIN: f64 = 0.25;
 pub const SCALE_MAX: f64 = 2.0;
+
+const MIB: u64 = 1024 * 1024;
+/// `--memory` の既定（バイト）。Lua のヒープ（#120）とデコードした画素（#121）の、それぞれの上限。
+pub const DEFAULT_MEMORY_LIMIT: u64 = 1024 * MIB;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputSelector {
@@ -38,6 +42,8 @@ pub struct Args {
     pub output: OutputSelector,
     /// `--perf`: 負荷を標準エラー出力へ出し続ける。
     pub perf: bool,
+    /// `--memory`: Lua のヒープとデコードした画素の、それぞれの上限（バイト）。None は上限なし（#132）。
+    pub memory_limit: Option<u64>,
     pub script: PathBuf,
 }
 
@@ -57,6 +63,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, Str
     let mut layer = LayerName::Background;
     let mut output = OutputSelector::All;
     let mut perf = false;
+    let mut memory_limit = Some(DEFAULT_MEMORY_LIMIT);
     let mut positional = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -85,6 +92,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, Str
                     .ok_or_else(|| {
                         format!("invalid {arg} value: {v} (must be {SCALE_MIN} to {SCALE_MAX})")
                     })?;
+            }
+            "-m" | "--memory" => {
+                let v = iter.next().ok_or(format!("{arg} requires a value"))?;
+                let mib = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|m| m.checked_mul(MIB).is_some())
+                    .ok_or_else(|| format!("invalid {arg} value: {v} (MiB, 0 for no limit)"))?;
+                memory_limit = (mib != 0).then(|| mib * MIB);
             }
             "-l" | "--layer" => {
                 let v = iter.next().ok_or(format!("{arg} requires a value"))?;
@@ -116,6 +132,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, Str
         layer,
         output,
         perf,
+        memory_limit,
         script: PathBuf::from(script),
     }))
 }
@@ -154,6 +171,7 @@ mod tests {
                 layer: LayerName::Background,
                 output: OutputSelector::All,
                 perf: false,
+                memory_limit: Some(1024 * 1024 * 1024),
                 script: "a.lua".into()
             }
         );
@@ -198,6 +216,35 @@ mod tests {
         assert!(p(&["-s", "inf", "a.lua"]).is_err());
         assert!(p(&["-s", "half", "a.lua"]).is_err());
         assert!(p(&["-s"]).is_err());
+    }
+
+    #[test]
+    fn parses_memory_in_mib() {
+        assert_eq!(run(&["-m", "2048", "a.lua"]).memory_limit, Some(2 << 30));
+        assert_eq!(run(&["--memory", "1", "a.lua"]).memory_limit, Some(1 << 20));
+        // 0 は上限なし。
+        assert_eq!(run(&["--memory", "0", "a.lua"]).memory_limit, None);
+        // バイトにしてあふれない最大の値。
+        let max = u64::MAX / MIB;
+        assert_eq!(
+            run(&["-m", &max.to_string(), "a.lua"]).memory_limit,
+            Some(max * MIB)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_memory() {
+        assert_eq!(
+            p(&["--memory", "1G", "a.lua"]),
+            Err("invalid --memory value: 1G (MiB, 0 for no limit)".into())
+        );
+        assert!(p(&["-m", "-1", "a.lua"]).is_err());
+        assert!(p(&["-m", "1.5", "a.lua"]).is_err());
+        assert!(p(&["-m", "", "a.lua"]).is_err());
+        assert!(p(&["-m", &(u64::MAX / MIB + 1).to_string(), "a.lua"]).is_err());
+        assert!(p(&["-m", "18446744073709551616", "a.lua"]).is_err());
+        assert!(p(&["-m"]).is_err());
+        assert!(p(&["a.lua", "--memory"]).is_err());
     }
 
     #[test]

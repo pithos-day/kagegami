@@ -1032,6 +1032,7 @@ impl App {
             seed,
             w.output_size,
             images,
+            self.args.memory_limit,
         )?;
         w.content = Some(Content::Lua(script));
         // 読み直したら、前の絵は黒に戻す（#83）。

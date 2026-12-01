@@ -127,6 +127,7 @@ fn draw_call_cost() {
             1,
             (1920, 1080),
             Rc::new(images),
+            Some(crate::cli::DEFAULT_MEMORY_LIMIT),
         )
         .unwrap();
         for _ in 0..20 {

@@ -27,7 +27,16 @@ fn run_images(src: &str) -> Script {
         ..Default::default()
     };
     let images = Images::from_images(vec![("a", sampler, img)]);
-    Script::with_images(src, "test", "TEST-1", 1, (800, 600), Rc::new(images)).unwrap()
+    Script::with_images(
+        src,
+        "test",
+        "TEST-1",
+        1,
+        (800, 600),
+        Rc::new(images),
+        Some(crate::cli::DEFAULT_MEMORY_LIMIT),
+    )
+    .unwrap()
 }
 
 fn err(body: &str) -> String {
