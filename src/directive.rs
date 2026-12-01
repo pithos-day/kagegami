@@ -937,6 +937,22 @@ mod tests {
     }
 
     #[test]
+    fn block_comments_closed_on_the_same_line() {
+        // 閉じた後ろにコードがあれば、そこで先頭のコメントは終わる。
+        let e = lua("--[==[ x ]==] local a = 1\n-- @image bg a.png\n").unwrap_err();
+        assert!(e.starts_with("2: @image must be"), "{e}");
+        // 開きと違う数の `=` の閉じは、終わりの印ではない。
+        let s = lua("--[==[ a ]] b ]=] c ]==]\n-- @image bg a.png\n").unwrap();
+        assert_eq!(s[0].name, "bg");
+        let s = lua("--[[]]\n-- @image bg a.png\n").unwrap();
+        assert_eq!(s[0].name, "bg");
+        // 開きの `/*` の `*` を、閉じの `*/` に数えない。
+        let s = glsl("/*/ x\n// @iChannel0 a.png\n*/\n// @iChannel1 b.png\n").unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "1");
+    }
+
+    #[test]
     fn other_at_names_are_plain_comments() {
         assert!(glsl("// @author me\n// @license MIT\n").unwrap().is_empty());
         assert!(lua("-- @author me\n").unwrap().is_empty());
