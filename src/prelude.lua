@@ -5,14 +5,16 @@
 --   壁紙スクリプトからは debug / getfenv が無いので届かない。
 -- * このチャンクは空の環境で動かすので、グローバルを参照しない（壁紙側で書き換えられても影響しない）。
 -- * 頂点を書く前に必ず残り容量を確かめる。満杯なら Rust 側へ渡してから書く。
--- * 図形の頂点は Rust 側の頂点の列の終わりに直接書く。列を確保し直すと場所が変わるので、
---   take・rust_clear・host.begin が返す（渡す）場所に、そのたびに buf を書き換える。
+-- * 図形の頂点は Rust 側の頂点の列の終わりに直接書く。書く場所（shapes.buf）と書いた数（shapes.n）は
+--   Rust が持つ動かない構造体に置き、列を確保し直したときは take・rust_clear の中と
+--   フレームの始めに Rust がまとめて書き換える。Lua 側に場所や数の写しを持たない
+--   （写しを書き換える途中でエラーが起きると、古い場所が残るため。#118）。
 -- * 返す関数は何も返さない（cdata を壁紙側に渡さない）。imagesize・transformPoint・
 --   inverseTransformPoint だけは数を 2 つ返す。
 -- * 画像は図形と別のバッファーに書く。書き込み済みの画像は、書き込み済みの図形より必ず前に描くもの
 --   （画像を書く前に、書き込み済みの図形を渡す）。なので渡すときは、いつも画像を先に渡す。
 
-local ffi, ptr, image_ptr, CAP, take, take_images, rust_clear, rust_blend, images,
+local ffi, shapes_ptr, image_ptr, CAP, take, take_images, rust_clear, rust_blend, images,
   sqrt, cos, sin, error, type, select = ...
 
 ffi.cdef [[
@@ -23,6 +25,10 @@ typedef struct {
   float e, k, gx, gy;
   uint32_t c, c2;
 } kagegami_vertex;
+typedef struct {
+  kagegami_vertex *buf;
+  int32_t n;
+} kagegami_shapes;
 typedef union { uint8_t b[4]; uint32_t u; } kagegami_rgba;
 typedef struct {
   float px, py;
@@ -33,10 +39,9 @@ typedef struct {
 } kagegami_image_vertex;
 ]]
 
-local VERTEX_PTR = ffi.typeof("kagegami_vertex *")
-local buf = ffi.cast(VERTEX_PTR, ptr)
+local shapes = ffi.cast("kagegami_shapes *", shapes_ptr)
 local ibuf = ffi.cast("kagegami_image_vertex *", image_ptr)
-ptr, image_ptr = nil, nil
+shapes_ptr, image_ptr = nil, nil
 
 -- 名前 → 番号（0 始まり）と、番号 + 1 → 幅・高さ。
 local IMAGE_INDEX, IMAGE_W, IMAGE_H = images.index, images.w, images.h
@@ -56,7 +61,6 @@ local CAPSULE, BOX, ELLIPSE, ARC, POLYGON, RADIAL, TRANSFORMED = 0, 1, 2, 3, 4, 
 -- polygon の頂点の数の上限。
 local MAX_VERTICES = 1024
 
-local n = 0 -- 書き込み済みの図形の頂点数
 local ni = 0 -- 書き込み済みの画像の頂点数
 local cur = -1 -- 書き込み済みの画像の番号
 local cr, cg, cb, ca = 255, 255, 255, 255
@@ -112,14 +116,13 @@ end
 
 local function flush()
   flush_images()
-  if n > 0 then
-    buf = ffi.cast(VERTEX_PTR, take(n))
-    n = 0
+  if shapes.n > 0 then
+    take()
   end
 end
 
 local function reserve()
-  if n + 4 > CAP then
+  if shapes.n + 4 > CAP then
     flush()
   end
 end
@@ -151,7 +154,9 @@ end
 -- 図形の頂点を 1 つ書く。(px, py) は画面の座標。k は図形の種類、e は図形ごとの値
 -- （render.rs の Vertex の param[0]）。
 local function putraw(px, py, lx, ly, sx, sy, k, e)
-  local v = buf[n]
+  local s = shapes
+  local i = s.n
+  local v = s.buf[i]
   v.px, v.py, v.lx, v.ly, v.sx, v.sy, v.e = px, py, lx, ly, sx, sy, e
   v.c = cpk
   if gmode == 0 then
@@ -165,7 +170,7 @@ local function putraw(px, py, lx, ly, sx, sy, k, e)
     end
     v.c2 = cpk2
   end
-  n = n + 1
+  s.n = i + 1
 end
 
 -- put は、(px, py) に今の変換を掛けてから書く。ローカル座標は変えない（図形が変換どおりの形になる）。
@@ -574,7 +579,7 @@ end
 
 -- 画像の頂点を書く前に、順番を保つために渡すものを渡し、空きを作る。
 local function reserve_image(i)
-  if n > 0 then
+  if shapes.n > 0 then
     flush()
   elseif i ~= cur then
     flush_images()
@@ -649,9 +654,10 @@ end
 
 function api.clear(r, g, b, ...)
   if select("#", ...) > 0 then too_many("clear", 3, ...) end
-  -- clear より前の図形と画像は見えなくなるので捨てる。
-  n, ni = 0, 0
-  buf = ffi.cast(VERTEX_PTR, rust_clear(num(r, "clear"), num(g, "clear"), num(b, "clear")))
+  num(r, "clear"); num(g, "clear"); num(b, "clear")
+  -- clear より前の図形と画像は見えなくなるので捨てる（図形は rust_clear の中で Rust が捨てる）。
+  ni = 0
+  rust_clear(r, g, b)
 end
 
 function api.blend(mode, ...)
@@ -759,9 +765,9 @@ end
 -- 以下は Rust 側だけが呼ぶ。
 local host = {}
 
-function host.begin(p)
-  buf = ffi.cast(VERTEX_PTR, p)
-  n, ni = 0, 0
+-- 図形の書く場所と数は、呼ぶ前に Rust が書き換えてある。
+function host.begin()
+  ni = 0
   cr, cg, cb, ca, cpk = 255, 255, 255, 255, WHITE
   gmode = 0
   ta, tb, tc, td, te, tf = 1, 0, 0, 1, 0, 0
