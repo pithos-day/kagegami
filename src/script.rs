@@ -645,25 +645,27 @@ impl Script {
         }
     }
 
+    // `set_screen`・`set_mouse` はフレームの外（`BusyGuard` の外）で呼ばれるので、
+    // `raw_set` で書き、スクリプトが付けた `__newindex` を呼ばない（#119）。
     pub fn set_screen(&self, screen_size: (u32, u32)) -> Result<(), String> {
         (|| -> mlua::Result<()> {
-            self.screen.set("w", screen_size.0)?;
-            self.screen.set("h", screen_size.1)
+            self.screen.raw_set("w", screen_size.0)?;
+            self.screen.raw_set("h", screen_size.1)
         })()
         .map_err(|e| e.to_string())
     }
 
     pub fn set_mouse(&self, m: &MouseState) -> Result<(), String> {
         (|| -> mlua::Result<()> {
-            self.mouse.set("x", m.x)?;
-            self.mouse.set("y", m.y)?;
-            self.mouse.set("inside", m.inside)?;
-            self.mouse.set("left", m.left)?;
-            self.mouse.set("right", m.right)?;
-            self.mouse.set("middle", m.middle)?;
-            self.mouse.set("press_x", m.press_x)?;
-            self.mouse.set("press_y", m.press_y)?;
-            self.mouse.set("dragging", m.dragging)
+            self.mouse.raw_set("x", m.x)?;
+            self.mouse.raw_set("y", m.y)?;
+            self.mouse.raw_set("inside", m.inside)?;
+            self.mouse.raw_set("left", m.left)?;
+            self.mouse.raw_set("right", m.right)?;
+            self.mouse.raw_set("middle", m.middle)?;
+            self.mouse.raw_set("press_x", m.press_x)?;
+            self.mouse.raw_set("press_y", m.press_y)?;
+            self.mouse.raw_set("dragging", m.dragging)
         })()
         .map_err(|e| e.to_string())
     }
@@ -1082,6 +1084,44 @@ mod tests {
         .unwrap();
         s.lua
             .load("assert(mouse.press_x == 10 and mouse.press_y == 20 and mouse.dragging == true)")
+            .exec()
+            .unwrap();
+    }
+
+    /// `mouse` に `__newindex` を付けても、`set_mouse` はスクリプトのコードを呼ばずに値を書く（#119）。
+    #[test]
+    fn set_mouse_does_not_call_newindex() {
+        let s = run(r#"
+            mouse.x = nil
+            setmetatable(mouse, { __newindex = function() hit = (hit or 0) + 1 end })
+        "#)
+        .unwrap();
+        s.set_mouse(&MouseState {
+            x: 30.0,
+            ..Default::default()
+        })
+        .unwrap();
+        s.lua
+            .load("assert(hit == nil, 'hit: ' .. tostring(hit)); assert(rawget(mouse, 'x') == 30)")
+            .exec()
+            .unwrap();
+    }
+
+    /// `screen` に `__newindex` を付けても、`set_screen` はスクリプトのコードを呼ばずに値を書く（#119）。
+    #[test]
+    fn set_screen_does_not_call_newindex() {
+        let s = run(r#"
+            screen.w = nil
+            screen.h = nil
+            setmetatable(screen, { __newindex = function() hit = (hit or 0) + 1 end })
+        "#)
+        .unwrap();
+        s.set_screen((1024, 768)).unwrap();
+        s.lua
+            .load(
+                "assert(hit == nil, 'hit: ' .. tostring(hit)); \
+                 assert(rawget(screen, 'w') == 1024 and rawget(screen, 'h') == 768)",
+            )
             .exec()
             .unwrap();
     }
