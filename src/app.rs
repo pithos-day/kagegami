@@ -330,6 +330,8 @@ struct ShaderState {
     keyboard: Option<Texture>,
     started: Instant,
     frame: i32,
+    /// `iFrameRate` の値。読み直したら `--fps` の値から数え直す（#87）。
+    frame_rate: shader::FrameRate,
 }
 
 impl ShaderState {
@@ -375,6 +377,7 @@ impl ShaderState {
             frame: self.frame,
             mouse,
             date: shader::local_date(),
+            frame_rate: self.frame_rate.tick(now),
         };
         // 出力のサイズや --scale が変わったら、中身を写してサイズを合わせる（#57）。
         if let Some(set) = &mut self.buffers {
@@ -902,6 +905,7 @@ impl App {
             keyboard,
             started: Instant::now(),
             frame: 0,
+            frame_rate: shader::FrameRate::new(self.args.fps),
         })));
         Ok(())
     }
@@ -1813,6 +1817,7 @@ void mainImage(out vec4 c, in vec2 p) {
             keyboard: None,
             started: Instant::now(),
             frame: 0,
+            frame_rate: shader::FrameRate::new(60.0),
         };
         eprintln!("renderer: {}", unsafe {
             gl.get_parameter_string(glow::RENDERER)
