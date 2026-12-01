@@ -227,6 +227,37 @@ const float PI = 3.14159265358979;
 "
 );
 
+/// `upload_cubemap` で、キューブマップに描くためだけに作り、成功しても失敗しても最後に消すもの。
+/// 作っていないものは None。
+struct CubemapWork {
+    /// 正距円筒図法からキューブマップの面に描くプログラム。
+    program: glow::Program,
+    /// 元の画像の 2D のテクスチャー。
+    src: Option<glow::Texture>,
+    /// キューブマップの面に描く framebuffer。
+    fbo: Option<glow::Framebuffer>,
+    /// 全画面の三角形を描く VAO。
+    vao: Option<glow::VertexArray>,
+}
+
+impl CubemapWork {
+    /// 作ったものをすべて消す。消す順は元の画像 → framebuffer → VAO → プログラム。
+    fn delete(self, gl: &glow::Context) {
+        unsafe {
+            if let Some(t) = self.src {
+                gl.delete_texture(t);
+            }
+            if let Some(f) = self.fbo {
+                gl.delete_framebuffer(f);
+            }
+            if let Some(v) = self.vao {
+                gl.delete_vertex_array(v);
+            }
+            gl.delete_program(self.program);
+        }
+    }
+}
+
 /// 正距円筒図法の画像 `img` から、面のサイズが `face` の RGBA8 のキューブマップを作る（#68）。
 /// 画像をいったん 2D のテクスチャーにし、GPU で 6 面に描いてから消す。mipmap ならその後に作る。
 /// `face` は `cubemap_face_size` で確かめた値を渡す。
@@ -250,11 +281,17 @@ pub fn upload_cubemap(
         let blend = gl.is_enabled(glow::BLEND);
         let mut viewport = [0i32; 4];
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
-        let mut created = (None, None, None, None);
+        let mut work = CubemapWork {
+            program,
+            src: None,
+            fbo: None,
+            vao: None,
+        };
+        let mut cube = None;
         let result = (|| -> Result<glow::Texture, String> {
             // 元の画像。経度の方向は端がつながるので repeat、緯度の方向は clamp にする。
             let src = gl.create_texture()?;
-            created.0 = Some(src);
+            work.src = Some(src);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -286,9 +323,9 @@ pub fn upload_cubemap(
                 glow::CLAMP_TO_EDGE as i32,
             );
 
-            let cube = gl.create_texture()?;
-            created.1 = Some(cube);
-            gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(cube));
+            let tex = gl.create_texture()?;
+            cube = Some(tex);
+            gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(tex));
             for i in 0..6 {
                 gl.tex_image_2d(
                     glow::TEXTURE_CUBE_MAP_POSITIVE_X + i,
@@ -308,9 +345,9 @@ pub fn upload_cubemap(
             }
 
             let fbo = gl.create_framebuffer()?;
-            created.2 = Some(fbo);
+            work.fbo = Some(fbo);
             let vao = gl.create_vertex_array()?;
-            created.3 = Some(vao);
+            work.vao = Some(vao);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.bind_vertex_array(Some(vao));
             gl.use_program(Some(program));
@@ -332,7 +369,7 @@ pub fn upload_cubemap(
                     glow::FRAMEBUFFER,
                     glow::COLOR_ATTACHMENT0,
                     glow::TEXTURE_CUBE_MAP_POSITIVE_X + i,
-                    Some(cube),
+                    Some(tex),
                     0,
                 );
                 let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
@@ -344,7 +381,7 @@ pub fn upload_cubemap(
                 gl.uniform_1_i32(face_loc.as_ref(), i as i32);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
-            Ok(cube)
+            Ok(tex)
         })();
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -355,17 +392,7 @@ pub fn upload_cubemap(
         if blend {
             gl.enable(glow::BLEND);
         }
-        let (src, cube, fbo, vao) = created;
-        if let Some(t) = src {
-            gl.delete_texture(t);
-        }
-        if let Some(f) = fbo {
-            gl.delete_framebuffer(f);
-        }
-        if let Some(v) = vao {
-            gl.delete_vertex_array(v);
-        }
-        gl.delete_program(program);
+        work.delete(gl);
         let cube = match result {
             Ok(c) => c,
             Err(e) => {

@@ -335,6 +335,32 @@ impl Passes {
     }
 }
 
+/// `ShaderState` のうち、読み直したときや作る途中で失敗したときに消す GL のオブジェクト。
+/// フィールドの意味は `ShaderState` の同じ名前のフィールドと同じ。
+struct ShaderObjects {
+    passes: Passes,
+    buffers: Option<BufferSet>,
+    cubemap: Option<CubemapPass>,
+    keyboard: Option<Texture>,
+    audio: Option<Texture>,
+}
+
+impl ShaderObjects {
+    /// 作ったものをすべて消す。消す順はパス → バッファー → Cubemap A → キーボード → 音。
+    fn delete(self, gl: &glow::Context) {
+        self.passes.delete(gl);
+        if let Some(set) = self.buffers {
+            set.delete(gl);
+        }
+        if let Some(c) = self.cubemap {
+            c.delete(gl);
+        }
+        for t in [self.keyboard, self.audio].into_iter().flatten() {
+            texture::delete(gl, t);
+        }
+    }
+}
+
 /// コンパイル済みのシェーダーと、`iTime`・`iFrame` の基準。
 struct ShaderState {
     passes: Passes,
@@ -361,16 +387,14 @@ struct ShaderState {
 impl ShaderState {
     /// プログラムとバッファーを消し、タイマーを返す。画像は使う出力がなくなったら `AssetCache::collect` で消える。
     fn delete(self, gl: &glow::Context) -> Option<GpuTimer> {
-        self.passes.delete(gl);
-        if let Some(set) = self.buffers {
-            set.delete(gl);
+        ShaderObjects {
+            passes: self.passes,
+            buffers: self.buffers,
+            cubemap: self.cubemap,
+            keyboard: self.keyboard,
+            audio: self.audio,
         }
-        if let Some(c) = self.cubemap {
-            c.delete(gl);
-        }
-        for t in [self.keyboard, self.audio].into_iter().flatten() {
-            texture::delete(gl, t);
-        }
+        .delete(gl);
         self.timer
     }
 
@@ -890,72 +914,53 @@ impl App {
         }
         // コンパイルできないシェーダーのために画像を読まないように、先にコンパイルする。
         let passes = Passes::compile(gl, &files)?;
-        let images = self.channels.get(&files.cache_key(), || {
-            ShaderImages::load(gl, &self.source, &files)
-        });
-        // 読み直しに失敗し続けても、どの出力も使っていない画像が溜まらないようにする。
-        self.channels.collect(gl);
+        // 作ったものを順に入れ、途中で失敗したらまとめて消す。
+        let mut made = ShaderObjects {
+            passes,
+            buffers: None,
+            cubemap: None,
+            keyboard: None,
+            audio: None,
+        };
+        let images = (|| {
+            let images = self.channels.get(&files.cache_key(), || {
+                ShaderImages::load(gl, &self.source, &files)
+            });
+            // 読み直しに失敗し続けても、どの出力も使っていない画像が溜まらないようにする。
+            self.channels.collect(gl);
+            let images = images?;
+            // 読み直したときは、バッファーを 0 から作り直す（iFrame も 0 に戻る）。
+            if files.has_buffers() {
+                let declared = files.buffers.each_ref().map(Option::is_some);
+                let size = self.wallpapers[i].buffer_size;
+                made.buffers = Some(BufferSet::new(
+                    gl,
+                    size,
+                    declared,
+                    files.mipmapped_buffers(),
+                    float_linear,
+                )?);
+            }
+            // 読み直したときは、Cubemap A も 0 から作り直す（バッファーと同じ）。
+            if files.cubemap.is_some() {
+                made.cubemap = Some(CubemapPass::new(
+                    gl,
+                    cubemap_pass::FACE_SIZE,
+                    files.mipmapped_cubemap(),
+                )?);
+            }
+            if files.uses_keyboard() {
+                made.keyboard = Some(texture::keyboard(gl)?);
+            }
+            if files.uses_audio() {
+                made.audio = Some(texture::audio(gl)?);
+            }
+            Ok(images)
+        })();
         let images = match images {
             Ok(im) => im,
             Err(e) => {
-                passes.delete(gl);
-                return Err(e);
-            }
-        };
-        // 読み直したときは、バッファーを 0 から作り直す（iFrame も 0 に戻る）。
-        let buffers = if files.has_buffers() {
-            let declared = files.buffers.each_ref().map(Option::is_some);
-            let size = self.wallpapers[i].buffer_size;
-            match BufferSet::new(gl, size, declared, files.mipmapped_buffers(), float_linear) {
-                Ok(set) => Some(set),
-                Err(e) => {
-                    passes.delete(gl);
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-        // 読み直したときは、Cubemap A も 0 から作り直す（バッファーと同じ）。
-        let cubemap = if files.cubemap.is_some() {
-            match CubemapPass::new(gl, cubemap_pass::FACE_SIZE, files.mipmapped_cubemap()) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    passes.delete(gl);
-                    if let Some(set) = buffers {
-                        set.delete(gl);
-                    }
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-        let inputs = (|| {
-            let keyboard = files
-                .uses_keyboard()
-                .then(|| texture::keyboard(gl))
-                .transpose()?;
-            match files.uses_audio().then(|| texture::audio(gl)).transpose() {
-                Ok(audio) => Ok((keyboard, audio)),
-                Err(e) => {
-                    if let Some(t) = keyboard {
-                        texture::delete(gl, t);
-                    }
-                    Err(e)
-                }
-            }
-        })();
-        let (keyboard, audio) = match inputs {
-            Ok(t) => t,
-            Err(e) => {
-                passes.delete(gl);
-                if let Some(set) = buffers {
-                    set.delete(gl);
-                }
-                if let Some(c) = cubemap {
-                    c.delete(gl);
-                }
+                made.delete(gl);
                 return Err(e);
             }
         };
@@ -986,14 +991,14 @@ impl App {
             }
         };
         self.wallpapers[i].content = Some(Content::Shader(Box::new(ShaderState {
-            passes,
+            passes: made.passes,
             images,
-            buffers,
-            cubemap,
+            buffers: made.buffers,
+            cubemap: made.cubemap,
             image_target: None,
             timer,
-            keyboard,
-            audio,
+            keyboard: made.keyboard,
+            audio: made.audio,
             started: Instant::now(),
             frame: 0,
             frame_rate: shader::FrameRate::new(self.args.fps),
