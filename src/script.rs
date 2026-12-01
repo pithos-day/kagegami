@@ -421,6 +421,20 @@ pub struct Script {
 }
 
 /// 壁紙スクリプトに見せないグローバル。ファイル読み込みや別環境への抜け道になるもの。
+/// テスト用（#142）: `jit` の表を残す registry の名前。
+#[cfg(test)]
+const TEST_JIT: &str = "kagegami_test_jit";
+
+/// テスト用（#142）: JIT を止め（`jit.off`）、コンパイルしたコードを捨てる（`jit.flush`）。JIT で
+/// コンパイルされた部分では命令ごとの hook が呼ばれないので、hook で数える命令の数が、どこがコンパイル
+/// されたかによって Lua の状態ごとに変わる。止めた後は、同じスクリプトなら毎回同じ数になる。
+#[cfg(test)]
+fn test_jit_off(lua: &Lua) -> mlua::Result<()> {
+    let jit: Table = lua.named_registry_value(TEST_JIT)?;
+    jit.get::<Function>("off")?.call::<()>(())?;
+    jit.get::<Function>("flush")?.call::<()>(())
+}
+
 const REMOVED_GLOBALS: &[&str] = &[
     "dofile",
     "loadfile",
@@ -766,6 +780,9 @@ impl Script {
             "noise",
             crate::lua_noise::lua_function(&lua, g.get("ffi")?)?,
         )?;
+        // テスト用（#142）: `jit` の表を、スクリプトから届かない registry に残す（`test_jit_off`）。
+        #[cfg(test)]
+        lua.set_named_registry_value(TEST_JIT, g.get::<Table>("jit")?)?;
         for name in REMOVED_GLOBALS {
             g.raw_set(*name, mlua::Nil)?;
         }
@@ -2016,7 +2033,8 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
 
     /// 円を n 個描いてから `pcall(call)` を呼び、その中の k 番目の命令でエラーを投げる（`call` を呼ぶ
     /// 直前から数える）。スクリプトがそのエラーを捕まえて、目印の円を 10 個描いたときの結果を返す。
-    /// エラーを捕まえなかったときや、フレームがエラーになったときは None（#118）。
+    /// エラーを捕まえなかったときや、フレームがエラーになったときは None（#118）。数え始める前（`arm`）に
+    /// JIT を止める（#142）。
     fn inject(n: usize, call: &str, k: u32) -> Option<Injected> {
         use std::cell::Cell;
         let s = run(&format!(
@@ -2039,6 +2057,8 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
         let arm = lua
             .create_function(move |lua, ()| {
                 l.set(lua.app_data_ref::<DrawList>().unwrap().batch.vertices.len());
+                // 数え始める前に JIT を止める（#142）。円を描くループは JIT のまま速く動かす。
+                test_jit_off(lua)?;
                 let count = Rc::new(Cell::new(0));
                 lua.set_hook(HookTriggers::new().every_nth_instruction(1), move |_, _| {
                     count.set(count.get() + 1);
@@ -2076,11 +2096,14 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
         })
     }
 
-    /// `inject` を k = 1〜60 で試し、捕まえた結果をすべて `check` で確かめる。`take`（か `clear`）の
+    /// `inject` を k = 1〜100 で試し、捕まえた結果をすべて `check` で確かめる。`take`（か `clear`）の
     /// 前で捕まえた場合と、後で捕まえた場合の両方があることも確かめる（テストが空振りしないように）。
+    /// 後で捕まえる k は 1〜数個しかないので、`inject` は数え始める前に JIT を止めて、毎回同じ k で踏む
+    /// ようにする（#142）。
+    /// JIT を止めたとき、後で捕まえる k は、`blend` が 25〜29、`clear` が 46、満杯からの `circle` が 67 以降。
     fn check_injected(n: usize, call: &str, check: impl Fn(&Injected) -> bool) {
         let (mut before, mut after) = (false, false);
-        for k in 1..=60 {
+        for k in 1..=100 {
             let Some(r) = inject(n, call, k) else {
                 continue;
             };
