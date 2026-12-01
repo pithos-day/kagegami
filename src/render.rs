@@ -224,7 +224,8 @@ impl Batch {
         let hw = (width * 0.5).max(0.0);
         let half = (sweep.abs() * 0.5).min(std::f32::consts::PI);
         let mid = start + sweep * 0.5;
-        if !(half >= 0.0) || mid.is_nan() {
+        // sweep か start が NaN なら mid も NaN になる。
+        if mid.is_nan() {
             return;
         }
         let (sm, cm) = mid.sin_cos();
@@ -273,7 +274,7 @@ impl Batch {
             let (a, b) = (p[i], p[(i + 1) % n]);
             area2 += a[0] * b[1] - b[0] * a[1];
         }
-        if !(area2.abs() > 1e-6) {
+        if area2.is_nan() || area2.abs() <= 1e-6 {
             return;
         }
         let sign = area2.signum();
