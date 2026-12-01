@@ -1086,6 +1086,44 @@ mod tests {
             .unwrap();
     }
 
+    /// `mouse` に `__newindex` を付けても、`set_mouse` はスクリプトのコードを呼ばずに値を書く（#119）。
+    #[test]
+    fn set_mouse_does_not_call_newindex() {
+        let s = run(r#"
+            mouse.x = nil
+            setmetatable(mouse, { __newindex = function() hit = (hit or 0) + 1 end })
+        "#)
+        .unwrap();
+        s.set_mouse(&MouseState {
+            x: 30.0,
+            ..Default::default()
+        })
+        .unwrap();
+        s.lua
+            .load("assert(hit == nil, 'hit: ' .. tostring(hit)); assert(rawget(mouse, 'x') == 30)")
+            .exec()
+            .unwrap();
+    }
+
+    /// `screen` に `__newindex` を付けても、`set_screen` はスクリプトのコードを呼ばずに値を書く（#119）。
+    #[test]
+    fn set_screen_does_not_call_newindex() {
+        let s = run(r#"
+            screen.w = nil
+            screen.h = nil
+            setmetatable(screen, { __newindex = function() hit = (hit or 0) + 1 end })
+        "#)
+        .unwrap();
+        s.set_screen((1024, 768)).unwrap();
+        s.lua
+            .load(
+                "assert(hit == nil, 'hit: ' .. tostring(hit)); \
+                 assert(rawget(screen, 'w') == 1024 and rawget(screen, 'h') == 768)",
+            )
+            .exec()
+            .unwrap();
+    }
+
     #[test]
     fn every_lua_example_loads_and_draws_a_frame() {
         let mut names = Vec::new();
