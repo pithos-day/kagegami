@@ -21,7 +21,7 @@ cp target/release/kagegami ~/.local/bin/
 ## 使い方
 
 ```sh
-kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
+kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
 ```
 
 - 拡張子が `.glsl` か `.frag` のファイルは GLSL の壁紙、それ以外は Lua の壁紙として読む
@@ -31,6 +31,7 @@ kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ove
 - `-f`, `--fps`: フレームレートの上限（既定 60）
 - `-s`, `--scale`: 出力の解像度に対する、描画する解像度の倍率（0.25〜2、既定 1）
 - `-l`, `--layer`: 描画するレイヤー（既定 `background`）
+- `-m`, `--memory`: Lua のヒープと、デコードした画像の画素の、それぞれの上限（MiB の整数、既定 1024）。`0` で上限なし。詳しくは [docs/usage.md](docs/usage.md#メモリーの上限)
 - `-p`, `--perf`: 壁紙の負荷を標準エラー出力に 1 秒ごとに出す
 - `-h`, `--help`: 使い方を出して終了する
 - `-v`, `--version`: 版（`kagegami 0.1.0` など）を出して終了する
