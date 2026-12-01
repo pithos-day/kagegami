@@ -277,7 +277,9 @@ fn regrow_images_segments_cost() {
         )
     }
     let reps = 15;
-    let cases: [(&str, &str, fn(&mut DrawList) -> usize); 2] = [
+    /// 列を 1 つ空にして領域を捨て、捨てた後の capacity を返す。
+    type DropVec = fn(&mut DrawList) -> usize;
+    let cases: [(&str, &str, DropVec); 2] = [
         ("images", "image('p', i % 1920, 0, 2, 2)", |dl| {
             let v = &mut dl.images;
             v.clear();
