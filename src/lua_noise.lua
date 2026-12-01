@@ -13,9 +13,13 @@ local noise3 = ffi.cast("double (*)(double, double, double)", p3)
 local noise4 = ffi.cast("double (*)(double, double, double, double)", p4)
 ffi, p1, p2, p3, p4 = nil, nil, nil, nil, nil
 
-local function num(v)
-  if type(v) ~= "number" then
-    error("noise: number expected, got " .. type(v), 3)
+-- 数でない最初の引数を見つけてエラーにする（遅い道。速い道は下の関数の中で type を直接比べる）。
+local function bad(x, y, z, w, n)
+  local args = { x, y, z, w }
+  for i = 1, n do
+    if type(args[i]) ~= "number" then
+      error("noise: number expected, got " .. type(args[i]), 3)
+    end
   end
 end
 
@@ -29,18 +33,22 @@ local function too_many(...)
 end
 
 -- love.math.noise と同じ: 引数の数で次元を選ぶ。1・2 次元は simplex、3・4 次元は Perlin。値は 0〜1。
+-- 引数を確かめる関数を何度も呼ぶと、トレースが長くなって遅くなるので、type を直接比べる。
 return function(x, y, z, w, ...)
+  local tx = type(x) ~= "number"
   if w ~= nil then
     if select("#", ...) > 0 then too_many(...) end
-    num(x) num(y) num(z) num(w)
+    if tx or type(y) ~= "number" or type(z) ~= "number" or type(w) ~= "number" then
+      bad(x, y, z, w, 4)
+    end
     return noise4(x, y, z, w)
   elseif z ~= nil then
-    num(x) num(y) num(z)
+    if tx or type(y) ~= "number" or type(z) ~= "number" then bad(x, y, z, w, 3) end
     return noise3(x, y, z)
   elseif y ~= nil then
-    num(x) num(y)
+    if tx or type(y) ~= "number" then bad(x, y, z, w, 2) end
     return noise2(x, y)
   end
-  num(x)
+  if tx then bad(x, y, z, w, 1) end
   return noise1(x)
 end

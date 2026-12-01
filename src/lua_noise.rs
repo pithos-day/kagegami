@@ -37,21 +37,30 @@ fn perm(i: i32) -> i32 {
     i32::from(PERM[i as usize])
 }
 
-/// 元の C の `FASTFLOOR`（`(int)x` で切り捨てる）。0 と負の整数では 1 小さくなる（値は連続のまま）。
-/// C と違い、整数にせず浮動小数点数のまま返すので、座標が大きくてもあふれない。
+/// 座標が入る格子の番号。元の C の `FASTFLOOR`（`(int)x` で切り捨てる）と同じく、0 と負の整数では
+/// 1 小さくなる（値は連続のまま）。番号（浮動小数点数）と、それを 0〜255 に折り返した値（C の `& 0xff`）を返す。
+/// C と違い、絶対値が 2³¹ 以上でもあふれない（番号を浮動小数点数のまま 256 で割った余りにする）。
 #[inline(always)]
-fn fastfloor(x: f64) -> f64 {
-    if x > 0.0 { x.floor() } else { x.ceil() - 1.0 }
+fn cell(x: f64) -> (f64, i32) {
+    if x.abs() < 2_147_483_648.0 {
+        let i = x as i32;
+        let i = if x > 0.0 { i } else { i - 1 };
+        (f64::from(i), i & 0xff)
+    } else {
+        cell_far(x)
+    }
 }
 
-/// 格子の番号を 0〜255 に折り返す（C の `& 0xff`）。2³¹ 以上でも 256 で割った余りにする。
+#[cold]
+fn cell_far(x: f64) -> (f64, i32) {
+    let f = if x > 0.0 { x.floor() } else { x.ceil() - 1.0 };
+    (f, f.rem_euclid(256.0) as i32 & 0xff)
+}
+
+/// 隣の格子の番号（0〜255）。
 #[inline(always)]
-fn wrap(f: f64) -> i32 {
-    if f.abs() < 2_147_483_648.0 {
-        (f as i32) & 0xff
-    } else {
-        f.rem_euclid(256.0) as i32 & 0xff
-    }
+fn next(i: i32) -> i32 {
+    (i + 1) & 0xff
 }
 
 #[inline(always)]
@@ -146,15 +155,15 @@ fn grad4(hash: i32, x: f64, y: f64, z: f64, t: f64) -> f64 {
 
 /// 1 次元の simplex ノイズ（-1〜1）。
 pub fn simplex1(x: f64) -> f64 {
-    let i0 = fastfloor(x);
+    let (i0, ii) = cell(x);
     let x0 = x - i0;
     let x1 = x0 - 1.0;
     let mut t0 = 1.0 - x0 * x0;
     t0 *= t0;
-    let n0 = t0 * t0 * grad1(perm(wrap(i0)), x0);
+    let n0 = t0 * t0 * grad1(perm(ii), x0);
     let mut t1 = 1.0 - x1 * x1;
     t1 *= t1;
-    let n1 = t1 * t1 * grad1(perm(wrap(i0 + 1.0)), x1);
+    let n1 = t1 * t1 * grad1(perm(next(ii)), x1);
     0.395 * (n0 + n1)
 }
 
@@ -163,8 +172,8 @@ pub fn simplex2(x: f64, y: f64) -> f64 {
     const F2: f64 = 0.366025403;
     const G2: f64 = 0.211324865;
     let s = (x + y) * F2;
-    let i = fastfloor(x + s);
-    let j = fastfloor(y + s);
+    let (i, ii) = cell(x + s);
+    let (j, jj) = cell(y + s);
     let t = (i + j) * G2;
     let x0 = x - (i - t);
     let y0 = y - (j - t);
@@ -173,8 +182,6 @@ pub fn simplex2(x: f64, y: f64) -> f64 {
     let y1 = y0 - f64::from(j1) + G2;
     let x2 = x0 - 1.0 + 2.0 * G2;
     let y2 = y0 - 1.0 + 2.0 * G2;
-    let ii = wrap(i);
-    let jj = wrap(j);
     let corner = |t: f64, hash: i32, x: f64, y: f64| {
         if t < 0.0 {
             0.0
@@ -196,13 +203,10 @@ pub fn simplex2(x: f64, y: f64) -> f64 {
 
 /// 3 次元の Perlin ノイズ（-1〜1）。
 pub fn perlin3(x: f64, y: f64, z: f64) -> f64 {
-    let (ix0, iy0, iz0) = (fastfloor(x), fastfloor(y), fastfloor(z));
-    let (fx0, fy0, fz0) = (x - ix0, y - iy0, z - iz0);
+    let ((fx, ix0), (fy, iy0), (fz, iz0)) = (cell(x), cell(y), cell(z));
+    let (fx0, fy0, fz0) = (x - fx, y - fy, z - fz);
     let (fx1, fy1, fz1) = (fx0 - 1.0, fy0 - 1.0, fz0 - 1.0);
-    let ix1 = wrap(ix0 + 1.0);
-    let iy1 = wrap(iy0 + 1.0);
-    let iz1 = wrap(iz0 + 1.0);
-    let (ix0, iy0, iz0) = (wrap(ix0), wrap(iy0), wrap(iz0));
+    let (ix1, iy1, iz1) = (next(ix0), next(iy0), next(iz0));
     let r = fade(fz0);
     let t = fade(fy0);
     let s = fade(fx0);
@@ -234,14 +238,10 @@ pub fn perlin3(x: f64, y: f64, z: f64) -> f64 {
 
 /// 4 次元の Perlin ノイズ（-1〜1）。
 pub fn perlin4(x: f64, y: f64, z: f64, w: f64) -> f64 {
-    let (ix0, iy0, iz0, iw0) = (fastfloor(x), fastfloor(y), fastfloor(z), fastfloor(w));
-    let (fx0, fy0, fz0, fw0) = (x - ix0, y - iy0, z - iz0, w - iw0);
+    let ((fx, ix0), (fy, iy0), (fz, iz0), (fw, iw0)) = (cell(x), cell(y), cell(z), cell(w));
+    let (fx0, fy0, fz0, fw0) = (x - fx, y - fy, z - fz, w - fw);
     let (fx1, fy1, fz1, fw1) = (fx0 - 1.0, fy0 - 1.0, fz0 - 1.0, fw0 - 1.0);
-    let ix1 = wrap(ix0 + 1.0);
-    let iy1 = wrap(iy0 + 1.0);
-    let iz1 = wrap(iz0 + 1.0);
-    let iw1 = wrap(iw0 + 1.0);
-    let (ix0, iy0, iz0, iw0) = (wrap(ix0), wrap(iy0), wrap(iz0), wrap(iw0));
+    let (ix1, iy1, iz1, iw1) = (next(ix0), next(iy0), next(iz0), next(iw0));
     let q = fade(fw0);
     let r = fade(fz0);
     let t = fade(fy0);
@@ -463,20 +463,19 @@ pub mod tests {
                 assert!((0.0..=1.0).contains(&n), "{d}D {x:e}: {n}");
             }
         }
-        // 2³¹ 未満では、格子の番号の折り返しは C の `& 0xff` と同じ。
-        for f in [
-            -2_147_483_648.0,
-            -257.0,
-            -1.0,
-            0.0,
-            255.0,
-            256.0,
-            2_147_483_647.0,
-        ] {
-            assert_eq!(wrap(f), (f as i32) & 0xff, "{f}");
-        }
-        assert_eq!(wrap(3e9), (3e9_f64 % 256.0) as i32);
-        assert_eq!(wrap(-3e9), (-3e9_f64).rem_euclid(256.0) as i32);
+        // 2³¹ 未満では C の FASTFLOOR と `& 0xff` と同じ。2³¹ 以上では、浮動小数点数の番号を 256 で割った余り。
+        assert_eq!(cell(2.5), (2.0, 2));
+        assert_eq!(cell(-0.5), (-1.0, 255));
+        assert_eq!(cell(0.0), (-1.0, 255));
+        assert_eq!(cell(-1.0), (-2.0, 254));
+        assert_eq!(cell(257.0), (257.0, 1));
+        assert_eq!(cell(2_147_483_647.5), (2_147_483_647.0, 255));
+        assert_eq!(cell(-2_147_483_647.5), (-2_147_483_648.0, 0));
+        assert_eq!(cell(3e9 + 0.5), (3e9, (3e9_f64 % 256.0) as i32));
+        assert_eq!(
+            cell(-3e9 + 0.5),
+            (-3e9, (-3e9_f64).rem_euclid(256.0) as i32)
+        );
     }
 
     #[test]
