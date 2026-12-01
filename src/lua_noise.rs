@@ -463,6 +463,20 @@ pub mod tests {
                 assert!((0.0..=1.0).contains(&n), "{d}D {x:e}: {n}");
             }
         }
+        // 軸ごとに大きさの違う座標（2D の simplex は軸を混ぜるので、大きい軸と小さい軸の組み合わせも確かめる）。
+        let mut v = 12_345_u64;
+        let mut rnd = || {
+            v = v.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mag = [1.0, 1e3, 2_147_483_648.0, 1e10, 4.5e15, 1e20][(v >> 60) as usize % 6];
+            ((v >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * mag
+        };
+        for _ in 0..20_000 {
+            let p = [rnd(), rnd(), rnd(), rnd()];
+            for d in 1..=4 {
+                let n = noise(&p[..d]).unwrap();
+                assert!((0.0..=1.0).contains(&n), "{d}D {p:?}: {n}");
+            }
+        }
         // 2³¹ 未満では C の FASTFLOOR と `& 0xff` と同じ。2³¹ 以上では、浮動小数点数の番号を 256 で割った余り。
         assert_eq!(cell(2.5), (2.0, 2));
         assert_eq!(cell(-0.5), (-1.0, 255));
