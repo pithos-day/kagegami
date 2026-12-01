@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn load_reports_the_line_and_path_of_a_missing_image() {
         let src = "-- @image a images/plasma.jpg\n-- @image b images/missing.png\n";
-        let specs = parse(src, Syntax::Lua).unwrap();
+        let specs = parse(src, Syntax::Lua).unwrap().images;
         let e = Images::load(&Source::disk(), &specs, Path::new("examples/x.lua"))
             .err()
             .unwrap();
@@ -187,7 +187,9 @@ mod tests {
 
     #[test]
     fn load_keeps_the_order_and_sizes() {
-        let specs = parse("-- @image p images/plasma.jpg\n", Syntax::Lua).unwrap();
+        let specs = parse("-- @image p images/plasma.jpg\n", Syntax::Lua)
+            .unwrap()
+            .images;
         let images = Images::load(&Source::disk(), &specs, Path::new("examples/x.lua")).unwrap();
         assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 512, 512)]);
     }
@@ -208,11 +210,13 @@ mod tests {
         );
         let source = Source::open(&zip).unwrap();
         assert!(!source.is_shader());
-        let specs = parse(src, Syntax::Lua).unwrap();
+        let specs = parse(src, Syntax::Lua).unwrap().images;
         let images = Images::load(&source, &specs, source.entry()).unwrap();
         assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 512, 512)]);
 
-        let specs = parse("\n-- @image p ~/plasma.jpg\n", Syntax::Lua).unwrap();
+        let specs = parse("\n-- @image p ~/plasma.jpg\n", Syntax::Lua)
+            .unwrap()
+            .images;
         let e = Images::load(&source, &specs, source.entry()).err().unwrap();
         assert!(
             e.ends_with("w.zip/w/main.lua:2: ~/plasma.jpg: absolute paths and ~/ cannot be used in a zip file"),

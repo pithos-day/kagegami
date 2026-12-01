@@ -15,12 +15,13 @@
 //!
 //! ```lua
 //! -- @image bg photo.jpg filter=linear
+//! -- @keep
 //! ```
 //!
 //! - ファイルの先頭から、コメント（行コメント・ブロックコメント）と空行が続く間に書く。
 //!   それより後ろの行コメントに書いた指定はエラーにする
-//! - 大文字・小文字を問わず `@ichannel` か `@image` で始まる名前（シェーダーでは `@buffer`・`@common`・`@cubemap` も）
-//!   だけを指定として確かめる。それ以外の `@author` などは、ただのコメントとして無視する
+//! - 大文字・小文字を問わず `@ichannel` か `@image` で始まる名前（シェーダーでは `@buffer`・`@common`・`@cubemap` も、
+//!   Lua では `@keep` も）だけを指定として確かめる。それ以外の `@author` などは、ただのコメントとして無視する
 
 use std::path::{Path, PathBuf};
 
@@ -245,6 +246,16 @@ enum Item {
     Buffer(usize, FileDecl),
     Common(FileDecl),
     Cubemap(FileDecl),
+    /// Lua の `@keep`（#83）。値は行番号。
+    Keep(usize),
+}
+
+/// Lua の壁紙のファイルの指定。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LuaHeader {
+    pub images: Vec<ImageSpec>,
+    /// `@keep`: 前のフレームの絵を残す（#83）。
+    pub keep: bool,
 }
 
 /// 絶対パスはそのまま、先頭の `~/` は `$HOME` に置き換え、それ以外は壁紙のファイルのディレクトリから。
@@ -259,13 +270,19 @@ fn resolve_path(path: &str, wallpaper: &Path, home: Option<&std::ffi::OsStr>) ->
     wallpaper.parent().unwrap_or(Path::new("")).join(p)
 }
 
-/// Lua の壁紙のファイルから画像の指定を読む。エラーは `行番号: 内容` の形で返す。
+/// Lua の壁紙のファイルから画像と `@keep` の指定を読む。エラーは `行番号: 内容` の形で返す。
 /// シェーダーの壁紙は `parse_glsl` を使う（ここではバッファーの指定を受け付けない）。
-pub fn parse(src: &str, syntax: Syntax) -> Result<Vec<ImageSpec>, String> {
-    let mut specs = Vec::new();
+pub fn parse(src: &str, syntax: Syntax) -> Result<LuaHeader, String> {
+    let mut h = LuaHeader::default();
     for item in items(src, syntax)? {
         match item {
-            Item::Image(spec) => specs.push(spec),
+            Item::Image(spec) => h.images.push(spec),
+            Item::Keep(line) => {
+                if h.keep {
+                    return Err(format!("{line}: @keep is specified twice"));
+                }
+                h.keep = true;
+            }
             Item::BufferRef(r) => {
                 return Err(format!("{}: buffers can only be used in shaders", r.line));
             }
@@ -287,7 +304,7 @@ pub fn parse(src: &str, syntax: Syntax) -> Result<Vec<ImageSpec>, String> {
             }
         }
     }
-    Ok(specs)
+    Ok(h)
 }
 
 /// シェーダーの壁紙のファイルから、画像とバッファーの指定を読む。エラーは `行番号: 内容` の形で返す。
@@ -321,6 +338,10 @@ pub fn parse_glsl(src: &str) -> Result<GlslHeader, String> {
                     return Err(format!("{}: @{CUBEMAP_NAME} is specified twice", d.line));
                 }
                 h.cubemap = Some(d);
+            }
+            // @keep は Lua の指定としてだけ読むので、ここには来ない。
+            Item::Keep(line) => {
+                return Err(format!("{line}: @keep can only be used in Lua wallpapers"));
             }
         }
     }
@@ -433,14 +454,15 @@ fn block_open_len(t: &str, syntax: Syntax) -> usize {
     }
 }
 
-/// 行コメントの中身が `@ichannel…` か `@image…`（シェーダーでは `@buffer…`・`@common…`・`@cubemap…` も）で
-/// 始まっていれば、その名前。
+/// 行コメントの中身が `@ichannel…` か `@image…`（シェーダーでは `@buffer…`・`@common…`・`@cubemap…` も、
+/// Lua では `@keep…` も）で始まっていれば、その名前。
 fn directive_name(comment: &str, syntax: Syntax) -> Option<&str> {
     let rest = comment.trim_start().strip_prefix('@')?;
     let name = rest.split_whitespace().next().unwrap_or("");
     let lower = name.to_ascii_lowercase();
     let known = lower.starts_with("ichannel")
         || lower.starts_with("image")
+        || (syntax == Syntax::Lua && lower.starts_with("keep"))
         || (syntax == Syntax::Glsl
             && (lower.starts_with("buffer")
                 || lower.starts_with("common")
@@ -555,6 +577,15 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("buffer") || lower.starts_with("common") || lower.starts_with("cubemap") {
         return file_decl(name, args, line).map(Some);
+    }
+    if syntax == Syntax::Lua && lower.starts_with("keep") {
+        if name != "keep" {
+            return Err(err(format!("unknown directive @{name} (use @keep)")));
+        }
+        if let Some(extra) = args.first() {
+            return Err(err(format!("@keep: unexpected argument {extra:?}")));
+        }
+        return Ok(Some(Item::Keep(line)));
     }
     let mut args = args.into_iter();
     let spec_name = match syntax {
@@ -815,7 +846,41 @@ mod tests {
     }
 
     fn lua(src: &str) -> Result<Vec<ImageSpec>, String> {
-        parse(src, Syntax::Lua)
+        parse(src, Syntax::Lua).map(|h| h.images)
+    }
+
+    #[test]
+    fn reads_keep_only_in_lua() {
+        let keep = |src: &str| parse(src, Syntax::Lua).map(|h| h.keep);
+        assert_eq!(keep("function draw() end\n"), Ok(false));
+        assert_eq!(keep("-- @keep\nfunction draw() end\n"), Ok(true));
+        assert_eq!(
+            keep("-- title\n-- @image a a.png\n--   @keep\n"),
+            Ok(true),
+            "@image と並べて、前に空白があってもよい"
+        );
+        assert_eq!(
+            keep("-- @keep\n-- @keep\n"),
+            Err("2: @keep is specified twice".into())
+        );
+        assert_eq!(
+            keep("-- @keep true\n"),
+            Err("1: @keep: unexpected argument \"true\"".into())
+        );
+        assert_eq!(
+            keep("-- @Keep\n"),
+            Err("1: unknown directive @Keep (use @keep)".into())
+        );
+        assert_eq!(
+            keep("-- @keepframe\n"),
+            Err("1: unknown directive @keepframe (use @keep)".into())
+        );
+        assert_eq!(
+            keep("function draw() end\n-- @keep\n"),
+            Err("2: @keep must be in the comments at the top of the file".into())
+        );
+        // シェーダーの壁紙では、ただのコメント。
+        assert_eq!(parse_glsl("// @keep\n").map(|h| h.images.len()), Ok(0));
     }
 
     #[test]

@@ -44,6 +44,7 @@ use crate::cubemap_pass::{self, CubemapPass};
 use crate::directive::{self, Syntax};
 use crate::directive::{Filter, Sampler};
 use crate::egl::{EglContext, EglSurface};
+use crate::kept_frame::KeptFrame;
 use crate::keyboard::{self, Keys};
 use crate::lua_images::Images;
 use crate::multipass::{PassFile, ShaderFiles};
@@ -176,6 +177,12 @@ pub struct Wallpaper {
     /// `--perf` のときだけ使う、Lua の壁紙の GPU 時間を測るタイマー。
     /// 描画するときに作る（EGL surface より先に Lua を読み込むことがあるため）。
     lua_timer: LuaTimer,
+    /// Lua の壁紙に `-- @keep` が書いてある（#83）。
+    keep: bool,
+    /// `@keep` の壁紙の前のフレームの絵。描画するときに作る（読み込むときはコンテキストが無いことがある）。
+    kept: Option<KeptFrame>,
+    /// 次に描くとき、`kept` を黒に戻す（壁紙を読み直したとき）。
+    kept_reset: bool,
 }
 
 /// Lua の壁紙の GPU 時間を測るタイマーの状態。
@@ -450,6 +457,40 @@ impl ShaderState {
 /// Lua の `update` に渡す `dt` の上限（秒）。
 const MAX_LUA_DT: f64 = 0.25;
 
+/// `@keep` の壁紙のテクスチャーを、描くバッファーの大きさで用意する（#83）。
+/// 大きさが変わったら作り直し（黒から始まる）、`reset` なら黒に戻す。
+fn prepare_kept<'a>(
+    name: &str,
+    kept: &'a mut Option<KeptFrame>,
+    reset: &mut bool,
+    size: (u32, u32),
+    gl: &glow::Context,
+) -> Result<&'a KeptFrame, String> {
+    if let Some(k) = kept.take_if(|k| k.size() != size) {
+        k.delete(gl);
+    }
+    let k = match kept {
+        Some(k) => {
+            if *reset {
+                k.clear(gl);
+            }
+            k
+        }
+        None => {
+            let (k, fallback) = KeptFrame::new(gl, size)?;
+            if let Some(reason) = fallback {
+                report(
+                    name,
+                    format!("@keep uses an RGBA8 texture instead of RGBA16F ({reason})"),
+                );
+            }
+            kept.insert(k)
+        }
+    };
+    *reset = false;
+    Ok(k)
+}
+
 /// 壁紙の中身を 1 フレーム描く。`dt` は前のフレームからの秒数。読み込めていないときや、
 /// エラーで止まっているときは黒で塗る。壁紙を止めるべきエラーが起きたら、そのメッセージを返す。
 /// `audio` は音のテクスチャーの中身（音を取り込んでいなければ None）。
@@ -477,6 +518,22 @@ fn draw_content(
             sh.draw(renderer.gl(), w.buffer_size, mouse, now, dt, &mut w.stats)
         }
         Some(Content::Lua(script)) if !w.failed => {
+            let kept = if w.keep {
+                let gl = renderer.gl();
+                Some(prepare_kept(
+                    &w.name,
+                    &mut w.kept,
+                    &mut w.kept_reset,
+                    w.buffer_size,
+                    gl,
+                )?)
+            } else {
+                // 読み直して `@keep` を消したら、テクスチャーも消す。
+                if let Some(k) = w.kept.take() {
+                    k.delete(renderer.gl());
+                }
+                None
+            };
             let timer = match &mut w.lua_timer {
                 LuaTimer::Ready(t) => Some(t),
                 _ => None,
@@ -488,11 +545,11 @@ fn draw_content(
                 Some(t) => {
                     w.stats.gpu(t.poll(renderer.gl()).as_slice());
                     t.begin(renderer.gl());
-                    let r = renderer.submit(&dl, script.images());
+                    let r = renderer.submit(&dl, script.images(), kept);
                     t.end(renderer.gl());
                     r
                 }
-                None => renderer.submit(&dl, script.images()),
+                None => renderer.submit(&dl, script.images(), kept),
             }
         }
         _ => {
@@ -791,6 +848,9 @@ impl App {
             keys: Keys::default(),
             stats: OutputStats::default(),
             lua_timer: LuaTimer::Unchecked,
+            keep: false,
+            kept: None,
+            kept_reset: false,
         });
     }
 
@@ -949,14 +1009,14 @@ impl App {
         }
         let path = &self.source.entry().to_path_buf();
         let src = self.source.read_to_string(path)?;
-        let specs =
+        let header =
             directive::parse(&src, Syntax::Lua).map_err(|e| format!("{}:{e}", path.display()))?;
-        self.set_watch(&specs);
+        self.set_watch(&header.images);
         // テクスチャーにするのは最初に描くとき。使われなくなった画像は render で消す。
         let source = &self.source;
         let images = self
             .lua_images
-            .get(&src, || Images::load(source, &specs, path))?;
+            .get(&src, || Images::load(source, &header.images, path))?;
         let w = &mut self.wallpapers[i];
         let script = Script::with_images(
             &src,
@@ -967,6 +1027,9 @@ impl App {
             images,
         )?;
         w.content = Some(Content::Lua(script));
+        // 読み直したら、前の絵は黒に戻す（#83）。
+        w.keep = header.keep;
+        w.kept_reset = true;
         Ok(())
     }
 
@@ -1450,6 +1513,9 @@ impl App {
             }
             if let LuaTimer::Ready(t) = std::mem::replace(&mut w.lua_timer, LuaTimer::Unavailable) {
                 t.delete(gl);
+            }
+            if let Some(k) = w.kept.take() {
+                k.delete(gl);
             }
             self.channels.collect(gl);
         }
@@ -2085,5 +2151,77 @@ void mainImage(out vec4 c, in vec2 p) {
         // iChannelResolution は (512, 2)。
         assert!(w.abs_diff(128) <= 1 && h.abs_diff(128) <= 1, "{w} {h}");
         assert_eq!(px(5)[0], 77);
+    }
+}
+
+/// `@keep` のテクスチャーを、大きさが変わったときと読み直したときに黒に戻すか（#83）。
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// (0, 0) の画素を読む。
+    fn pixel(gl: &glow::Context, k: &KeptFrame) -> [f32; 4] {
+        let mut px = [0f32; 4];
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(k.framebuffer()));
+            gl.read_pixels(
+                0,
+                0,
+                1,
+                1,
+                glow::RGBA,
+                glow::FLOAT,
+                glow::PixelPackData::Slice(Some(bytemuck_f32(&mut px))),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        px
+    }
+
+    fn bytemuck_f32(px: &mut [f32; 4]) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u8>(), 16) }
+    }
+
+    fn paint_white(gl: &glow::Context, k: &KeptFrame) {
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(k.framebuffer()));
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[1.0; 4]);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    #[test]
+    fn kept_frame_is_reset_to_black_on_resize_and_reload() {
+        let Some((_egl, gl)) = crate::gpu_test::context() else {
+            eprintln!("skipped: no surfaceless EGL display");
+            return;
+        };
+        let ext = gl.supported_extensions();
+        if !crate::kept_frame::half_float_renderable(|e| ext.contains(e)) {
+            // RGBA8 は FLOAT で読めないので、このテストは RGBA16F で確かめる。
+            eprintln!("skipped: RGBA16F is not renderable");
+            return;
+        }
+        const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+        let (mut kept, mut reset) = (None, false);
+        let k = prepare_kept("TEST-1", &mut kept, &mut reset, (8, 8), &gl).unwrap();
+        assert_eq!(pixel(&gl, k), BLACK, "作ったとき");
+        paint_white(&gl, k);
+
+        let k = prepare_kept("TEST-1", &mut kept, &mut reset, (8, 8), &gl).unwrap();
+        assert_eq!(pixel(&gl, k), [1.0; 4], "次のフレームは残る");
+
+        reset = true;
+        let k = prepare_kept("TEST-1", &mut kept, &mut reset, (8, 8), &gl).unwrap();
+        assert_eq!(pixel(&gl, k), BLACK, "読み直したとき");
+        assert!(!reset);
+        paint_white(&gl, k);
+
+        let k = prepare_kept("TEST-1", &mut kept, &mut reset, (16, 8), &gl).unwrap();
+        assert_eq!(k.size(), (16, 8));
+        assert_eq!(pixel(&gl, k), BLACK, "大きさが変わったとき");
+
+        kept.take().unwrap().delete(&gl);
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
     }
 }
