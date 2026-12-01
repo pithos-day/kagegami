@@ -863,6 +863,20 @@ mod tests {
         );
     }
 
+    /// 暴走してメモリーを増やし続ける壁紙は、上限（1 GiB）で止まる（#120）。
+    #[test]
+    fn lua_memory_is_limited() {
+        let s = run(r#"t = {}
+function update() t[#t + 1] = string.rep("x", 256 * 1024 * 1024, tostring(#t)) end"#)
+        .unwrap();
+        // 256 MiB ずつ 6 フレーム（1.5 GiB）増やす前に止まる。
+        let err = (0..6)
+            .find_map(|_| s.frame(1.0 / 60.0).err())
+            .expect("no error up to 1.5 GiB");
+        assert!(err.contains("not enough memory"), "{err}");
+        assert!(s.used_memory() <= 1024 * 1024 * 1024, "{}", s.used_memory());
+    }
+
     #[test]
     fn used_memory_grows_with_lua_allocations() {
         let s = run("t = {}").unwrap();
