@@ -1325,7 +1325,7 @@ impl App {
         };
         #[cfg(not(feature = "gpu-bench"))]
         let result = draw_content(w, renderer, now, dt, audio.as_ref());
-        let failed = match result {
+        let frame_failed = match result {
             Ok(()) => false,
             Err(e) => {
                 report(&w.name, e);
@@ -1344,7 +1344,7 @@ impl App {
             };
             b.end(renderer.gl(), t0, label);
         }
-        if failed && w.presented {
+        if frame_failed && w.presented {
             // 直前のフレームを表示したまま止める。
             w.failed = true;
             return;
@@ -1365,7 +1365,7 @@ impl App {
         w.frame_pending = true;
         w.presented = true;
         w.stats.frame();
-        w.failed |= failed;
+        w.failed |= frame_failed;
         w.drag.frame_rendered();
         w.keys.frame_rendered();
     }
