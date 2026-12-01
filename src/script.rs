@@ -598,6 +598,12 @@ impl Script {
         &self.images
     }
 
+    /// 計測用（#86）: Lua の状態。
+    #[cfg(test)]
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
+    }
+
     /// Lua が使っているメモリ（バイト）。
     pub fn used_memory(&self) -> usize {
         self.lua.used_memory()
