@@ -260,3 +260,86 @@ fn regrow_cost() {
         );
     }
 }
+
+/// 画像の頂点（`images`）と区間（`segments`）の確保した領域が無い状態から、それらの多いフレームを
+/// 描く時間（#141。`regrow_cost` と同じ測り方）。`images` は画像を n 枚、`segments` は画像と円を
+/// 交互に n 個ずつ（区間が 2n 個）描き、それぞれの列だけを捨ててから描く。
+#[test]
+#[ignore]
+fn regrow_images_segments_cost() {
+    fn stats(v: &mut [f64]) -> String {
+        v.sort_by(f64::total_cmp);
+        format!(
+            "{:.3}（{:.3}〜{:.3}）",
+            v[v.len() / 2],
+            v[0],
+            v[v.len() - 1]
+        )
+    }
+    let reps = 15;
+    let cases: [(&str, &str, fn(&mut DrawList) -> usize); 2] = [
+        ("images", "image('p', i % 1920, 0, 2, 2)", |dl| {
+            let v = &mut dl.images;
+            v.clear();
+            v.shrink_to(0);
+            v.capacity()
+        }),
+        (
+            "segments",
+            "image('p', i % 1920, 0, 2, 2) circle(i % 1920, 5, 1)",
+            |dl| {
+                let v = &mut dl.segments;
+                v.clear();
+                v.shrink_to(0);
+                v.capacity()
+            },
+        ),
+    ];
+    for (label, call, drop_vec) in cases {
+        for n in [10_000, 100_000, 250_000, 500_000] {
+            let img = crate::image::Image {
+                width: 16,
+                height: 16,
+                rgba: vec![255; 16 * 16 * 4],
+            };
+            let images = Images::from_images(vec![("p", Default::default(), img)]);
+            let s = Script::with_images(
+                &format!("function draw() for i = 1, {n} do {call} end end"),
+                "regrow",
+                "B",
+                1,
+                (1920, 1080),
+                Rc::new(images),
+                Some(crate::cli::DEFAULT_MEMORY_LIMIT),
+            )
+            .unwrap();
+            for _ in 0..3 {
+                drop(s.frame(0.0).unwrap());
+            }
+            let (mut keep, mut regrow, mut shrink) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..reps {
+                let t = Instant::now();
+                drop(s.frame(0.0).unwrap());
+                keep.push(t.elapsed().as_secs_f64() * 1e3);
+                {
+                    let mut dl = s.lua().app_data_mut::<DrawList>().unwrap();
+                    let t = Instant::now();
+                    assert_eq!(drop_vec(&mut dl), 0);
+                    shrink.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                let t = Instant::now();
+                drop(s.frame(0.0).unwrap());
+                regrow.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let dl = s.frame(0.0).unwrap();
+            eprintln!(
+                "{label} n={n} (images {} quads, segments {}): keep {} ms, regrow {} ms, shrink {} ms",
+                dl.images.len() / 4,
+                dl.segments.len(),
+                stats(&mut keep),
+                stats(&mut regrow),
+                stats(&mut shrink)
+            );
+        }
+    }
+}
