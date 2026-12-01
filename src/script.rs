@@ -112,6 +112,39 @@ struct KeyboardState {
     used: bool,
 }
 
+/// `audio.spectrum`・`audio.wave` が読む音（#81）。
+struct AudioState {
+    /// テクスチャーと同じ中身（先頭の 512 個がスペクトル、残りが波形）。
+    frame: crate::audio::Frame,
+    /// どちらかを一度でも呼んだか。呼んだら、音を取り込み始める。
+    used: bool,
+}
+
+/// `audio.spectrum`・`audio.wave` の関数。`offset` は `AudioState::frame` の中の位置。
+fn audio_reader(lua: &Lua, name: &'static str, offset: usize) -> mlua::Result<Function> {
+    use crate::audio::WIDTH;
+    lua.create_function(move |lua, i: mlua::Value| {
+        let i = match i {
+            mlua::Value::Integer(i) => i as f64,
+            mlua::Value::Number(n) => n,
+            v => {
+                return Err(mlua::Error::runtime(format!(
+                    "audio.{name}: expected an index from 1 to {WIDTH}, got {}",
+                    v.type_name()
+                )));
+            }
+        };
+        if !(i >= 1.0 && i <= WIDTH as f64 && i.fract() == 0.0) {
+            return Err(mlua::Error::runtime(format!(
+                "audio.{name}: index {i} is out of range (1 to {WIDTH})"
+            )));
+        }
+        let mut a = lua.app_data_mut::<AudioState>().unwrap();
+        a.used = true;
+        Ok(a.frame[offset + i as usize - 1] as f64 / 255.0)
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MouseState {
     pub x: f32,
@@ -513,6 +546,14 @@ impl Script {
             })?,
         )?;
         g.set("keyboard", &keyboard)?;
+        lua.set_app_data(AudioState {
+            frame: crate::audio::SILENT,
+            used: false,
+        });
+        let audio = lua.create_table()?;
+        audio.set("spectrum", audio_reader(&lua, "spectrum", 0)?)?;
+        audio.set("wave", audio_reader(&lua, "wave", crate::audio::WIDTH)?)?;
+        g.set("audio", &audio)?;
 
         // 無限ループ対策。JIT コンパイルされたコードでは呼ばれないことがあるので、
         // 最終的な歯止めは main 側の watchdog が担う。
@@ -579,6 +620,16 @@ impl Script {
     /// `keyboard.down` を一度でも呼んだか（読み込みのときも含む）。
     pub fn uses_keyboard(&self) -> bool {
         self.lua.app_data_ref::<KeyboardState>().unwrap().used
+    }
+
+    /// `audio.spectrum`・`audio.wave` で読む音。
+    pub fn set_audio(&self, frame: &crate::audio::Frame) {
+        self.lua.app_data_mut::<AudioState>().unwrap().frame = *frame;
+    }
+
+    /// `audio.spectrum`・`audio.wave` を一度でも呼んだか（読み込みのときも含む）。
+    pub fn uses_audio(&self) -> bool {
+        self.lua.app_data_ref::<AudioState>().unwrap().used
     }
 
     /// マウスのボタン操作をコールバックに渡す。
@@ -773,6 +824,73 @@ mod tests {
             (
                 "keyboard.down()",
                 "keyboard.down: expected a key name, got nil",
+            ),
+        ] {
+            let e = run(src).err().unwrap();
+            assert!(e.contains(want), "{src}: {e}");
+        }
+    }
+
+    #[test]
+    fn audio_reads_the_frame_and_marks_use() {
+        let s = run(r#"
+            got = {}
+            function update()
+                got.s1 = audio.spectrum(1); got.s512 = audio.spectrum(512)
+                got.w1 = audio.wave(1); got.w512 = audio.wave(512.0)
+            end
+        "#)
+        .unwrap();
+        // 読み込んだだけでは、音を使う壁紙にしない。
+        assert!(!s.uses_audio());
+        drop(s.frame(0.1).unwrap());
+        assert!(s.uses_audio());
+        // 取り込む前は無音（スペクトルは 0、波形は 128/255）。
+        s.lua
+            .load("assert(got.s1 == 0 and got.w1 == 128 / 255)")
+            .exec()
+            .unwrap();
+        let mut f = crate::audio::SILENT;
+        f[0] = 255;
+        f[511] = 51;
+        f[512] = 0;
+        f[1023] = 255;
+        s.set_audio(&f);
+        drop(s.frame(0.1).unwrap());
+        s.lua
+            .load("assert(got.s1 == 1 and got.s512 == 0.2 and got.w1 == 0 and got.w512 == 1)")
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn audio_at_load_marks_use_and_rejects_bad_indices() {
+        let s = run("local v = audio.wave(1)").unwrap();
+        assert!(s.uses_audio());
+        for (src, want) in [
+            (
+                "audio.spectrum(0)",
+                "audio.spectrum: index 0 is out of range (1 to 512)",
+            ),
+            (
+                "audio.wave(513)",
+                "audio.wave: index 513 is out of range (1 to 512)",
+            ),
+            (
+                "audio.wave(1.5)",
+                "audio.wave: index 1.5 is out of range (1 to 512)",
+            ),
+            (
+                "audio.spectrum(0/0)",
+                "audio.spectrum: index NaN is out of range (1 to 512)",
+            ),
+            (
+                r#"audio.spectrum("1")"#,
+                "audio.spectrum: expected an index from 1 to 512, got string",
+            ),
+            (
+                "audio.wave()",
+                "audio.wave: expected an index from 1 to 512, got nil",
             ),
         ] {
             let e = run(src).err().unwrap();

@@ -33,6 +33,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
+use crate::audio;
 use crate::buffers::{self, BufferSet};
 use crate::cli::{Args, LayerName};
 use crate::cubemap_pass::{self, CubemapPass};
@@ -162,6 +163,8 @@ struct Pass {
     buffer_refs: [Option<(usize, Sampler)>; 4],
     /// キーボードの入力を渡すチャンネル（#69）。
     keyboard: [bool; 4],
+    /// 音のスペクトルと波形を渡すチャンネル（#81）。
+    audio: [bool; 4],
     /// チャンネルごとの、Cubemap A を読むときの filter（#72）。Cubemap A を渡さないチャンネルは None。
     cubemap: [Option<Filter>; 4],
 }
@@ -184,6 +187,7 @@ impl Pass {
             program,
             buffer_refs: file.buffer_refs().map(|r| r.map(|r| (r.buffer, r.sampler))),
             keyboard: file.keyboard_channels(),
+            audio: file.audio_channels(),
             cubemap: file.cubemap_refs().map(|r| r.map(|r| r.sampler.filter)),
         })
     }
@@ -193,12 +197,16 @@ impl Pass {
         channels: &Channels,
         buffers: Option<&BufferSet>,
         cube: Option<&CubemapPass>,
-        keyboard: Option<&Texture>,
+        inputs: Inputs,
     ) -> Bindings {
         let mut b = Bindings::images(channels);
-        if let Some(t) = keyboard {
-            for (i, _) in self.keyboard.iter().enumerate().filter(|(_, k)| **k) {
-                b.set_keyboard(i, t);
+        for (tex, used) in [
+            (inputs.keyboard, &self.keyboard),
+            (inputs.audio, &self.audio),
+        ] {
+            let Some(t) = tex else { continue };
+            for (i, _) in used.iter().enumerate().filter(|(_, u)| **u) {
+                b.set_input(i, t);
             }
         }
         if let Some(set) = buffers {
@@ -219,6 +227,13 @@ impl Pass {
         }
         b
     }
+}
+
+/// キーボードの入力と音のテクスチャー。使わない壁紙では None。
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    keyboard: Option<&'a Texture>,
+    audio: Option<&'a Texture>,
 }
 
 /// Image と Buffer A〜D と Cubemap A のパス。
@@ -290,6 +305,8 @@ struct ShaderState {
     timer: Option<GpuTimer>,
     /// キーボードの入力のテクスチャー（この出力のもの）。キーボードを使わない壁紙では None。
     keyboard: Option<Texture>,
+    /// 音のテクスチャー（この出力のもの、#81）。音を使わない壁紙では None。
+    audio: Option<Texture>,
     started: Instant,
     frame: i32,
 }
@@ -304,7 +321,7 @@ impl ShaderState {
         if let Some(c) = self.cubemap {
             c.delete(gl);
         }
-        if let Some(t) = self.keyboard {
+        for t in [self.keyboard, self.audio].into_iter().flatten() {
             texture::delete(gl, t);
         }
         self.timer
@@ -345,6 +362,10 @@ impl ShaderState {
         if let Some(t) = self.timer.as_mut() {
             t.begin(gl);
         }
+        let inputs = Inputs {
+            keyboard: self.keyboard.as_ref(),
+            audio: self.audio.as_ref(),
+        };
         // A → B → C → D → Cubemap A → Image の順に描く。前に描いたパスは今のフレーム、
         // 自分と後ろのパスは前のフレームの結果を読む（Shadertoy と同じ。Cubemap A は #72 で確かめた）。
         for (i, pass) in self.passes.buffers.iter().enumerate() {
@@ -353,12 +374,7 @@ impl ShaderState {
             else {
                 continue;
             };
-            let b = pass.bindings(
-                channels,
-                Some(set),
-                self.cubemap.as_ref(),
-                self.keyboard.as_ref(),
-            );
+            let b = pass.bindings(channels, Some(set), self.cubemap.as_ref(), inputs);
             set.begin(gl, i);
             pass.program.draw(gl, &u, &b);
             set.end(gl, i);
@@ -368,12 +384,7 @@ impl ShaderState {
             self.cubemap.as_mut(),
             &self.images.cubemap,
         ) {
-            let b = pass.bindings(
-                channels,
-                self.buffers.as_ref(),
-                Some(cube),
-                self.keyboard.as_ref(),
-            );
+            let b = pass.bindings(channels, self.buffers.as_ref(), Some(cube), inputs);
             pass.program.draw_cubemap(gl, &u, &b, cube);
         }
         // バッファーと Cubemap A は、描き終えると framebuffer を 0 に戻す。
@@ -384,7 +395,7 @@ impl ShaderState {
             &self.images.image,
             self.buffers.as_ref(),
             self.cubemap.as_ref(),
-            self.keyboard.as_ref(),
+            inputs,
         );
         self.passes.image.program.draw(gl, &u, &b);
         if let Some(t) = self.timer.as_mut() {
@@ -400,11 +411,13 @@ const MAX_LUA_DT: f64 = 0.25;
 
 /// 壁紙の中身を 1 フレーム描く。`dt` は前のフレームからの秒数。読み込めていないときや、
 /// エラーで止まっているときは黒で塗る。壁紙を止めるべきエラーが起きたら、そのメッセージを返す。
+/// `audio` は音のテクスチャーの中身（音を取り込んでいなければ None）。
 fn draw_content(
     w: &mut Wallpaper,
     renderer: &mut Renderer,
     now: Instant,
     dt: f64,
+    audio: Option<&audio::Frame>,
 ) -> Result<(), String> {
     match &mut w.content {
         Some(Content::Shader(sh)) if !w.failed => {
@@ -415,7 +428,10 @@ fn draw_content(
             );
             // キーボードの入力は、出力ごとに描く直前に送る（押したフレームの印が出力ごとに違うため）。
             if let Some(t) = &sh.keyboard {
-                texture::update_keyboard(renderer.gl(), t, &w.keys.texture());
+                texture::update_input(renderer.gl(), t, &w.keys.texture());
+            }
+            if let Some(t) = &sh.audio {
+                texture::update_input(renderer.gl(), t, audio.unwrap_or(&audio::SILENT));
             }
             sh.draw(renderer.gl(), w.buffer_size, mouse, now, dt, &mut w.stats)
         }
@@ -468,6 +484,8 @@ pub struct App {
     keyboard_on: bool,
     /// wlr-layer-shell が古く `on_demand` を使えないことを一度警告したか。
     keyboard_warned: bool,
+    /// 音を使う壁紙の間だけ取り込む（#81）。
+    audio: Option<audio::Input>,
     compositor: CompositorState,
     layer_shell: LayerShell,
     viewporter: Option<WpViewporter>,
@@ -616,6 +634,7 @@ impl App {
             layout: keyboard::Layout::default(),
             keyboard_on: false,
             keyboard_warned: false,
+            audio: None,
             compositor,
             layer_shell,
             viewporter,
@@ -782,22 +801,33 @@ impl App {
         } else {
             None
         };
-        let keyboard = if files.uses_keyboard() {
-            match texture::keyboard(gl) {
-                Ok(t) => Some(t),
+        let inputs = (|| {
+            let keyboard = files
+                .uses_keyboard()
+                .then(|| texture::keyboard(gl))
+                .transpose()?;
+            match files.uses_audio().then(|| texture::audio(gl)).transpose() {
+                Ok(audio) => Ok((keyboard, audio)),
                 Err(e) => {
-                    passes.delete(gl);
-                    if let Some(set) = buffers {
-                        set.delete(gl);
+                    if let Some(t) = keyboard {
+                        texture::delete(gl, t);
                     }
-                    if let Some(c) = cubemap {
-                        c.delete(gl);
-                    }
-                    return Err(e);
+                    Err(e)
                 }
             }
-        } else {
-            None
+        })();
+        let (keyboard, audio) = match inputs {
+            Ok(t) => t,
+            Err(e) => {
+                passes.delete(gl);
+                if let Some(set) = buffers {
+                    set.delete(gl);
+                }
+                if let Some(c) = cubemap {
+                    c.delete(gl);
+                }
+                return Err(e);
+            }
         };
         let old = match self.wallpapers[i].content.take() {
             Some(Content::Shader(old)) => Some(old),
@@ -833,6 +863,7 @@ impl App {
             image_target: None,
             timer,
             keyboard,
+            audio,
             started: Instant::now(),
             frame: 0,
         })));
@@ -938,6 +969,25 @@ impl App {
             Some(Content::Lua(script)) => script.uses_keyboard(),
             None => false,
         })
+    }
+
+    /// 壁紙が音を使うか。シェーダーは `@iChannelN audio` の指定があるとき、Lua は `audio.spectrum`・
+    /// `audio.wave` を一度でも呼んだとき（#81）。
+    fn wants_audio(&self) -> bool {
+        self.wallpapers.iter().any(|w| match &w.content {
+            Some(Content::Shader(sh)) => sh.audio.is_some(),
+            Some(Content::Lua(script)) => script.uses_audio(),
+            None => false,
+        })
+    }
+
+    /// 音を使う壁紙があれば取り込み、なくなったら止める。
+    fn sync_audio(&mut self) {
+        match (self.wants_audio(), self.audio.is_some()) {
+            (true, false) => self.audio = Some(audio::Input::start()),
+            (false, true) => self.audio = None,
+            _ => {}
+        }
     }
 
     /// layer surface の keyboard_interactivity を、壁紙がキーボードを使うかに合わせる。
@@ -1090,13 +1140,18 @@ impl App {
         }
         // Lua の壁紙は、keyboard.down を呼んだフレームのあとで on_demand にする。
         self.sync_keyboard(qh);
+        // 音も同じく、audio.spectrum などを呼んだフレームのあとで取り込み始める。
+        self.sync_audio();
     }
 
     /// i 番目の出力の壁紙を 1 フレーム描いて提示する。
     fn render(&mut self, i: usize, qh: &QueueHandle<Self>, now: Instant) {
+        // 同じ render_due で描く出力は、同じ時刻の音を読む。
+        let audio = self.audio.as_mut().map(|a| *a.frame(now));
         let w = &mut self.wallpapers[i];
         if let Some(Content::Lua(script)) = &w.content {
             script.set_keys(w.keys.names_down());
+            script.set_audio(audio.as_ref().unwrap_or(&audio::SILENT));
             if let Err(e) = script.set_mouse(&w.mouse) {
                 report(&w.name, e);
             }
@@ -1132,10 +1187,10 @@ impl App {
                 b.draw_glsl(renderer.gl(), w.buffer_size.0, w.buffer_size.1);
                 Ok(())
             }
-            _ => draw_content(w, renderer, now, dt),
+            _ => draw_content(w, renderer, now, dt, audio.as_ref()),
         };
         #[cfg(not(feature = "gpu-bench"))]
-        let result = draw_content(w, renderer, now, dt);
+        let result = draw_content(w, renderer, now, dt, audio.as_ref());
         let failed = match result {
             Ok(()) => false,
             Err(e) => {
@@ -1675,6 +1730,7 @@ void mainImage(out vec4 c, in vec2 p) {
             image_target: None,
             timer: None,
             keyboard: None,
+            audio: None,
             started: Instant::now(),
             frame: 0,
         };
@@ -1787,5 +1843,105 @@ void mainImage(out vec4 c, in vec2 p) {
             "iChannelResolution is 1024 (clamped to 255)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    /// x = 0〜3: 音のテクスチャーの (スペクトル, 波形) を texelFetch で読んだ値（列 0・100・200・511）。
+    /// x = 4: (列 0 と 1 の間のスペクトルを texture で読んだ値, iChannelResolution[0].x / 1024, .y / 4)。
+    /// x = 5: Buffer A が自分の iChannel1 の音から読んだ、列 3 の波形。
+    const IMAGE: &str = "// @bufferA a.glsl
+// @iChannel0 audio
+// @iChannel2 bufferA filter=nearest
+const int COLS[4] = int[4](0, 100, 200, 511);
+void mainImage(out vec4 c, in vec2 p) {
+    int x = int(p.x);
+    if (x < 4) {
+        c = vec4(texelFetch(iChannel0, ivec2(COLS[x], 0), 0).r, texelFetch(iChannel0, ivec2(COLS[x], 1), 0).r, 0.0, 1.0);
+    } else if (x == 4) {
+        float mid = texture(iChannel0, vec2(1.0 / 512.0, 0.25)).r;
+        c = vec4(mid, iChannelResolution[0].x / 1024.0, iChannelResolution[0].y / 4.0, 1.0);
+    } else {
+        c = texelFetch(iChannel2, ivec2(0), 0);
+    }
+}
+";
+
+    const BUFFER: &str = "// @iChannel1 audio
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(texelFetch(iChannel1, ivec2(3, 1), 0).r);
+}
+";
+
+    /// `@iChannelN audio` のチャンネルで、Image と Buffer A が音のテクスチャーを読める。512×2・R8・linear。
+    #[test]
+    fn shader_reads_audio_texture() {
+        let Some((_egl, gl)) = crate::gpu_test::context() else {
+            eprintln!("skipped: no surfaceless EGL display");
+            return;
+        };
+        let gl = &gl;
+        let dir = std::env::temp_dir().join(format!("kagegami-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.glsl"), IMAGE).unwrap();
+        std::fs::write(dir.join("a.glsl"), BUFFER).unwrap();
+        let source = Source::open(&dir.join("main.glsl")).unwrap();
+        let files = ShaderFiles::read(&source, source.entry(), &mut vec![]).unwrap();
+        assert!(files.uses_audio());
+        let float_linear = buffers::check_support(gl).unwrap();
+        let passes = Passes::compile(gl, &files).unwrap();
+        let images = Rc::new(ShaderImages::load(gl, &source, &files).unwrap());
+        let size = (8, 1);
+        let declared = files.buffers.each_ref().map(Option::is_some);
+        let buffers =
+            BufferSet::new(gl, size, declared, files.mipmapped_buffers(), float_linear).unwrap();
+        let tex = texture::audio(gl).unwrap();
+        let mut frame = audio::SILENT;
+        for (i, v) in [(0, 10), (1, 210), (100, 100), (200, 200), (511, 255)] {
+            frame[i] = v;
+        }
+        for (i, v) in [(0, 1), (3, 77), (100, 50), (200, 150), (511, 250)] {
+            frame[audio::WIDTH + i] = v;
+        }
+        texture::update_input(gl, &tex, &frame);
+        let mut state = ShaderState {
+            passes,
+            images: images.clone(),
+            buffers: Some(buffers),
+            cubemap: None,
+            image_target: None,
+            timer: None,
+            keyboard: None,
+            audio: Some(tex),
+            started: Instant::now(),
+            frame: 0,
+        };
+        let mut stats = OutputStats::default();
+        let out = crate::gpu_test::render(gl, size, || {
+            state.image_target =
+                unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) };
+            state
+                .draw(gl, size, [0.0; 4], Instant::now(), 0.0, &mut stats)
+                .unwrap();
+        });
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+        state.delete(gl);
+        Rc::try_unwrap(images).ok().unwrap().delete(gl);
+        let _ = std::fs::remove_dir_all(&dir);
+        let px = |x: usize| [out[x * 4], out[x * 4 + 1], out[x * 4 + 2]];
+        assert_eq!(px(0)[..2], [10, 1]);
+        assert_eq!(px(1)[..2], [100, 50]);
+        assert_eq!(px(2)[..2], [200, 150]);
+        assert_eq!(px(3)[..2], [255, 250]);
+        // 列 0 と 1 の境目を linear で読むと、間の値（(10 + 210) / 2）になる。
+        let [mid, w, h] = px(4);
+        assert!(mid.abs_diff(110) <= 1, "{mid}");
+        // iChannelResolution は (512, 2)。
+        assert!(w.abs_diff(128) <= 1 && h.abs_diff(128) <= 1, "{w} {h}");
+        assert_eq!(px(5)[0], 77);
     }
 }

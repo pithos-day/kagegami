@@ -7,6 +7,7 @@
 //! // @common common.glsl
 //! // @iChannel2 bufferA filter=nearest
 //! // @iChannel3 noise3d-rgba
+//! // @iChannel2 audio
 //! // @iChannel0 sky.jpg type=cubemap
 //! // @cubemapA cube.glsl
 //! // @iChannel1 cubemapA filter=mipmap
@@ -137,6 +138,18 @@ pub struct KeyboardRef {
     pub line: usize,
 }
 
+/// チャンネルに PC で鳴っている音を渡す指定の名前（#81）。
+pub const AUDIO: &str = "audio";
+
+/// `@iChannelN audio` のように、チャンネルに音のスペクトルと波形を渡す指定（#81）。設定は書けない
+/// （Shadertoy と同じく linear・clamp で読む）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioRef {
+    /// チャンネルの番号（0〜3）。
+    pub channel: usize,
+    pub line: usize,
+}
+
 /// 組み込みの 3D ノイズの名前（#70）。
 pub const NOISE_NAMES: [(&str, Noise); 2] =
     [("noise3d-grey", Noise::Grey), ("noise3d-rgba", Noise::Rgba)];
@@ -172,6 +185,7 @@ pub struct GlslHeader {
     pub images: Vec<ImageSpec>,
     pub buffer_refs: Vec<BufferRef>,
     pub keyboard_refs: Vec<KeyboardRef>,
+    pub audio_refs: Vec<AudioRef>,
     pub noise_refs: Vec<NoiseRef>,
     pub cubemap_refs: Vec<CubemapRef>,
     /// `@bufferA`〜`@bufferD`。添字はバッファーの添字。
@@ -199,7 +213,7 @@ impl GlslHeader {
             .min_by_key(|(line, _)| *line)
     }
 
-    /// 画像・バッファー・ノイズ・キーボード・Cubemap A の指定のうち、最初に書かれた行。どれもなければ None。
+    /// 画像・バッファー・ノイズ・キーボード・音・Cubemap A の指定のうち、最初に書かれた行。どれもなければ None。
     pub fn first_channel(&self) -> Option<(usize, usize)> {
         let images = self
             .images
@@ -207,12 +221,14 @@ impl GlslHeader {
             .map(|s| (s.line, s.name.parse().unwrap_or(0)));
         let refs = self.buffer_refs.iter().map(|r| (r.line, r.channel));
         let keyboard = self.keyboard_refs.iter().map(|r| (r.line, r.channel));
+        let audio = self.audio_refs.iter().map(|r| (r.line, r.channel));
         let noise = self.noise_refs.iter().map(|r| (r.line, r.channel));
         let cubemap = self.cubemap_refs.iter().map(|r| (r.line, r.channel));
         images
             .chain(refs)
             .chain(noise)
             .chain(keyboard)
+            .chain(audio)
             .chain(cubemap)
             .min_by_key(|(line, _)| *line)
     }
@@ -223,6 +239,7 @@ enum Item {
     Image(ImageSpec),
     BufferRef(BufferRef),
     KeyboardRef(KeyboardRef),
+    AudioRef(AudioRef),
     NoiseRef(NoiseRef),
     CubemapRef(CubemapRef),
     Buffer(usize, FileDecl),
@@ -256,6 +273,9 @@ pub fn parse(src: &str, syntax: Syntax) -> Result<Vec<ImageSpec>, String> {
             Item::KeyboardRef(r) => {
                 return Err(format!("{}: keyboard can only be used in shaders", r.line));
             }
+            Item::AudioRef(r) => {
+                return Err(format!("{}: audio can only be used in shaders", r.line));
+            }
             Item::NoiseRef(r) => {
                 return Err(format!("{}: noise can only be used in shaders", r.line));
             }
@@ -278,6 +298,7 @@ pub fn parse_glsl(src: &str) -> Result<GlslHeader, String> {
             Item::Image(spec) => h.images.push(spec),
             Item::BufferRef(r) => h.buffer_refs.push(r),
             Item::KeyboardRef(r) => h.keyboard_refs.push(r),
+            Item::AudioRef(r) => h.audio_refs.push(r),
             Item::NoiseRef(r) => h.noise_refs.push(r),
             Item::CubemapRef(r) => h.cubemap_refs.push(r),
             Item::Buffer(i, d) => {
@@ -351,6 +372,7 @@ fn items(src: &str, syntax: Syntax) -> Result<Vec<Item>, String> {
                         Item::Image(spec) => Some(spec.name.clone()),
                         Item::BufferRef(r) => Some(r.channel.to_string()),
                         Item::KeyboardRef(r) => Some(r.channel.to_string()),
+                        Item::AudioRef(r) => Some(r.channel.to_string()),
                         Item::NoiseRef(r) => Some(r.channel.to_string()),
                         Item::CubemapRef(r) => Some(r.channel.to_string()),
                         _ => None,
@@ -572,22 +594,26 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
         return cubemap_ref(&label, spec_name.parse().unwrap_or(0), args, line).map(Some);
     }
     if syntax == Syntax::Glsl && buffer.is_none() && noise.is_none() {
-        if path == KEYBOARD {
-            if let Some(opt) = args.next() {
+        let channel = spec_name.parse().unwrap_or(0);
+        for name in [KEYBOARD, AUDIO] {
+            if path == name {
+                if let Some(opt) = args.next() {
+                    return Err(err(format!(
+                        "{label}: {name} takes no options, got {opt:?}"
+                    )));
+                }
+                return Ok(Some(if name == KEYBOARD {
+                    Item::KeyboardRef(KeyboardRef { channel, line })
+                } else {
+                    Item::AudioRef(AudioRef { channel, line })
+                }));
+            }
+            // `Keyboard` のような書き間違いは、画像のファイルとして探さずにエラーにする。
+            if path.eq_ignore_ascii_case(name) {
                 return Err(err(format!(
-                    "{label}: keyboard takes no options, got {opt:?}"
+                    "{label}: unknown channel {path:?} (write {name}; use ./{path} for a file)"
                 )));
             }
-            return Ok(Some(Item::KeyboardRef(KeyboardRef {
-                channel: spec_name.parse().unwrap_or(0),
-                line,
-            })));
-        }
-        // `Keyboard` のような書き間違いは、画像のファイルとして探さずにエラーにする。
-        if path.eq_ignore_ascii_case(KEYBOARD) {
-            return Err(err(format!(
-                "{label}: unknown channel {path:?} (write {KEYBOARD}; use ./{path} for a file)"
-            )));
         }
     }
     // Lua の画像は 1 枚の絵として置くことが多いので、拡大したときに反対側の端が縁に混ざらないよう
@@ -1058,6 +1084,50 @@ mod tests {
         // Lua の @image に keyboard と書いたら、keyboard という名前の画像のファイル。
         let specs = lua("-- @image k keyboard\n").unwrap();
         assert_eq!(specs[0].path, "keyboard");
+    }
+
+    #[test]
+    fn reads_audio_channels() {
+        let h = parse_glsl("// @iChannel0 photo.png\n// @iChannel2 audio\n").unwrap();
+        assert_eq!(
+            h.audio_refs,
+            [AudioRef {
+                channel: 2,
+                line: 2
+            }]
+        );
+        assert!(h.keyboard_refs.is_empty());
+        assert_eq!(h.images.len(), 1);
+        let h = parse_glsl("// @iChannel3 audio\n").unwrap();
+        assert_eq!(h.first_channel(), Some((1, 3)));
+        // ./audio は画像のファイル。
+        let h = parse_glsl("// @iChannel0 ./audio\n").unwrap();
+        assert!(h.audio_refs.is_empty());
+        assert_eq!(h.images[0].path, "./audio");
+        for (src, want) in [
+            (
+                "// @iChannel0 audio filter=nearest",
+                "1: @iChannel0: audio takes no options, got \"filter=nearest\"",
+            ),
+            (
+                "// @iChannel0 Audio",
+                "1: @iChannel0: unknown channel \"Audio\" (write audio; use ./Audio for a file)",
+            ),
+            (
+                "// @iChannel0 audio\n// @iChannel0 keyboard",
+                "2: @iChannel0 is specified twice",
+            ),
+            (
+                "void f() {}\n// @iChannel0 audio",
+                "2: @iChannel0 must be in the comments at the top",
+            ),
+        ] {
+            let e = parse_glsl(src).unwrap_err();
+            assert!(e.starts_with(want), "{src:?}: {e}");
+        }
+        // Lua の @image に audio と書いたら、audio という名前の画像のファイル。
+        let specs = lua("-- @image a audio\n").unwrap();
+        assert_eq!(specs[0].path, "audio");
     }
 
     #[test]
