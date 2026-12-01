@@ -148,7 +148,7 @@ end
 function draw()
   local t = date()
   local s = t.sec + t.frac          -- なめらかに動く秒針
-  local utc_hour = (t.hour - t.utcoff / 3600) % 24
+  local utc = (t.hour * 3600 + t.min * 60 + t.sec - t.utcoff) % 86400  -- UTC の 0 時からの秒数
 end
 ```
 
