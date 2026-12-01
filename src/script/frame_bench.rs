@@ -203,3 +203,59 @@ fn transform_call_cost() {
         eprintln!("{label}: {ns:.2} ns per call");
     }
 }
+
+/// 頂点の列の確保した領域が無い状態から、図形の多いフレームを描く時間（#108 の R4）。
+/// 確保した領域を残したまま描く時間（`keep`）と、領域を捨ててから描く時間（`regrow`）と、
+/// 空の列を `shrink_to(PRELUDE_CAP)` で縮める時間（`shrink`）を、図形の数ごとに交互に測る。
+#[test]
+#[ignore]
+fn regrow_cost() {
+    fn stats(v: &mut [f64]) -> String {
+        v.sort_by(f64::total_cmp);
+        format!(
+            "{:.3}（{:.3}〜{:.3}）",
+            v[v.len() / 2],
+            v[0],
+            v[v.len() - 1]
+        )
+    }
+    let reps = 15;
+    for shapes in [10_000, 100_000, 250_000, 500_000, 1_000_000] {
+        let s = Script::from_source(
+            &format!("function draw() for i = 1, {shapes} do rect(i % 1920, 0, 1, 1) end end"),
+            "regrow",
+            "B",
+            1,
+            (1920, 1080),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            drop(s.frame(0.0).unwrap());
+        }
+        let (mut keep, mut regrow, mut shrink) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..reps {
+            let t = Instant::now();
+            assert_eq!(s.frame(0.0).unwrap().batch.quads(), shapes);
+            keep.push(t.elapsed().as_secs_f64() * 1e3);
+
+            {
+                let mut dl = s.lua().app_data_mut::<DrawList>().unwrap();
+                let v = &mut dl.batch.vertices;
+                v.clear();
+                let t = Instant::now();
+                v.shrink_to(PRELUDE_CAP);
+                shrink.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(v.capacity() < shapes * 4 || shapes * 4 <= PRELUDE_CAP);
+            }
+            let t = Instant::now();
+            assert_eq!(s.frame(0.0).unwrap().batch.quads(), shapes);
+            regrow.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        eprintln!(
+            "{shapes} shapes: keep {} ms, regrow {} ms, shrink {} ms",
+            stats(&mut keep),
+            stats(&mut regrow),
+            stats(&mut shrink)
+        );
+    }
+}
