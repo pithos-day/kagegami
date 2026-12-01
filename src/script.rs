@@ -62,6 +62,16 @@ impl DrawList {
         self.segments.clear();
     }
 
+    /// prelude が次に図形の頂点を書く場所（`batch.vertices` の終わり）。後ろに PRELUDE_CAP 個分の
+    /// 空きを確保してから返す。`batch.vertices` の確保し直しで場所が変わるので、prelude は
+    /// `take`・`clear`・フレームの始めのたびに、ここが返す場所に書き換える。
+    fn shape_ptr(&mut self) -> *mut Vertex {
+        let v = &mut self.batch.vertices;
+        v.reserve(PRELUDE_CAP);
+        // 安全性: len は capacity 以下なので、終わりを指すポインターは確保した範囲の中（か終わり）。
+        unsafe { v.as_mut_ptr().add(v.len()) }
+    }
+
     /// 図形と画像を合わせた四角形の数。
     pub fn quads(&self) -> usize {
         self.batch.quads() + self.images.len() / 4
@@ -218,7 +228,7 @@ pub fn spawn_watchdog(limit: Duration) {
 }
 
 pub struct Script {
-    // lua を先に drop する（prelude が _buf を指しているため、宣言順を変えないこと）。
+    // lua を先に drop する（prelude が _image_buf を指しているため、宣言順を変えないこと）。
     lua: Lua,
     screen: Table,
     mouse: Table,
@@ -228,7 +238,6 @@ pub struct Script {
     begin: Function,
     finish: Function,
     /// prelude が ffi で直接書き込む頂点バッファー（図形と画像）。確保した後は動かさない。
-    _buf: Box<[Vertex]>,
     _image_buf: Box<[ImageVertex]>,
     images: Rc<Images>,
 }
@@ -289,22 +298,23 @@ fn check_take(lua: &Lua, dl: &DrawList, n: i64) -> mlua::Result<()> {
     Ok(())
 }
 
-fn host_fns(
-    lua: &Lua,
-    buf: *mut Vertex,
-    image_buf: *mut ImageVertex,
-    images: usize,
-) -> mlua::Result<HostFns> {
-    let base = buf as usize;
+fn host_fns(lua: &Lua, image_buf: *mut ImageVertex, images: usize) -> mlua::Result<HostFns> {
+    // prelude は `batch.vertices` の終わりの空き（`DrawList::shape_ptr`）に直接書く。`take(n)` は、
+    // 書いた n 個を `batch.vertices` に入れ、次に書く場所を返す。
     let take = lua.create_function(move |lua, n: i64| {
         let mut dl = lua.app_data_mut::<DrawList>().unwrap();
         check_take(lua, &dl, n)?;
-        // 安全性: buf は PRELUDE_CAP 個の Vertex を持つ Box で、Script が生きている間は動かない。
-        let src = unsafe { std::slice::from_raw_parts(base as *const Vertex, n as usize) };
         let start = dl.batch.quads();
-        dl.batch.vertices.extend_from_slice(src);
+        let v = &mut dl.batch.vertices;
+        if v.len() + n as usize > v.capacity() {
+            return Err(mlua::Error::runtime("internal: vertex buffer overrun"));
+        }
+        // 安全性: shape_ptr が空きを PRELUDE_CAP 個分確保してから場所を渡し、prelude は n 個
+        // （PRELUDE_CAP 以下、check_take で確かめた）をそこに書いた。Vertex はどのバイト列でもよい。
+        unsafe { v.set_len(v.len() + n as usize) };
+        let ptr = dl.shape_ptr();
         dl.push(Kind::Shapes, start, n as usize / 4);
-        Ok(())
+        Ok(mlua::LightUserData(ptr.cast()))
     })?;
     let image_base = image_buf as usize;
     let take_images = lua.create_function(move |lua, (n, i): (i64, i64)| {
@@ -327,7 +337,7 @@ fn host_fns(
         let mut dl = lua.app_data_mut::<DrawList>().unwrap();
         dl.discard();
         dl.clear = Some([r, g, b]);
-        Ok(())
+        Ok(mlua::LightUserData(dl.shape_ptr().cast()))
     })?;
     let blend = lua.create_function(|lua, mode: mlua::Value| {
         let blend = match mode.as_string().map(|s| s.as_bytes().to_vec()).as_deref() {
@@ -386,7 +396,7 @@ fn install_prelude(
     image_buf: *mut ImageVertex,
     images: &Images,
 ) -> mlua::Result<(Function, Function)> {
-    let host = host_fns(lua, buf, image_buf, images.len())?;
+    let host = host_fns(lua, image_buf, images.len())?;
     // 名前 → 番号（0 始まり）と、番号（1 始まり）→ 幅・高さ。名前の表と番号の表は分けておく。
     let index = lua.create_table()?;
     let widths = lua.create_table()?;
@@ -517,9 +527,7 @@ impl Script {
         screen_size: (u32, u32),
         images: Rc<Images>,
     ) -> mlua::Result<Self> {
-        let buf = vec![Vertex::default(); PRELUDE_CAP].into_boxed_slice();
         let image_buf = vec![ImageVertex::default(); PRELUDE_CAP].into_boxed_slice();
-        let buf_ptr = buf.as_ptr() as *mut Vertex;
         let image_buf_ptr = image_buf.as_ptr() as *mut ImageVertex;
         let g = lua.globals();
         let jit: Table = g.get("jit")?;
@@ -551,6 +559,7 @@ impl Script {
 
         lua.set_app_data(DrawList::default());
         lua.app_data_mut::<DrawList>().unwrap().reset();
+        let buf_ptr = lua.app_data_mut::<DrawList>().unwrap().shape_ptr();
 
         let (begin, finish) = install_prelude(&lua, buf_ptr, image_buf_ptr, &images)?;
         g.set(
@@ -621,7 +630,6 @@ impl Script {
             jit_enabled,
             begin,
             finish,
-            _buf: buf,
             _image_buf: image_buf,
             images,
         };
@@ -713,8 +721,14 @@ impl Script {
         let _busy = BusyGuard::new();
         self.lua
             .set_app_data(Deadline(Instant::now() + FRAME_BUDGET));
-        self.lua.app_data_mut::<DrawList>().unwrap().reset();
-        self.begin.call::<()>(()).map_err(|e| e.to_string())?;
+        let ptr = {
+            let mut dl = self.lua.app_data_mut::<DrawList>().unwrap();
+            dl.reset();
+            dl.shape_ptr()
+        };
+        self.begin
+            .call::<()>(mlua::LightUserData(ptr.cast()))
+            .map_err(|e| e.to_string())?;
         self.call("update", dt).map_err(|e| e.to_string())?;
         self.call("draw", ()).map_err(|e| e.to_string())?;
         self.finish.call::<()>(()).map_err(|e| e.to_string())?;

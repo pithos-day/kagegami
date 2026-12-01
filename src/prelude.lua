@@ -5,6 +5,8 @@
 --   壁紙スクリプトからは debug / getfenv が無いので届かない。
 -- * このチャンクは空の環境で動かすので、グローバルを参照しない（壁紙側で書き換えられても影響しない）。
 -- * 頂点を書く前に必ず残り容量を確かめる。満杯なら Rust 側へ渡してから書く。
+-- * 図形の頂点は Rust 側の頂点の列の終わりに直接書く。列を確保し直すと場所が変わるので、
+--   take・rust_clear・host.begin が返す（渡す）場所に、そのたびに buf を書き換える。
 -- * 返す関数は何も返さない（cdata を壁紙側に渡さない）。imagesize・transformPoint・
 --   inverseTransformPoint だけは数を 2 つ返す。
 -- * 画像は図形と別のバッファーに書く。書き込み済みの画像は、書き込み済みの図形より必ず前に描くもの
@@ -31,7 +33,8 @@ typedef struct {
 } kagegami_image_vertex;
 ]]
 
-local buf = ffi.cast("kagegami_vertex *", ptr)
+local VERTEX_PTR = ffi.typeof("kagegami_vertex *")
+local buf = ffi.cast(VERTEX_PTR, ptr)
 local ibuf = ffi.cast("kagegami_image_vertex *", image_ptr)
 ptr, image_ptr = nil, nil
 
@@ -110,7 +113,7 @@ end
 local function flush()
   flush_images()
   if n > 0 then
-    take(n)
+    buf = ffi.cast(VERTEX_PTR, take(n))
     n = 0
   end
 end
@@ -648,7 +651,7 @@ function api.clear(r, g, b, ...)
   if select("#", ...) > 0 then too_many("clear", 3, ...) end
   -- clear より前の図形と画像は見えなくなるので捨てる。
   n, ni = 0, 0
-  rust_clear(num(r, "clear"), num(g, "clear"), num(b, "clear"))
+  buf = ffi.cast(VERTEX_PTR, rust_clear(num(r, "clear"), num(g, "clear"), num(b, "clear")))
 end
 
 function api.blend(mode, ...)
@@ -756,7 +759,8 @@ end
 -- 以下は Rust 側だけが呼ぶ。
 local host = {}
 
-function host.begin()
+function host.begin(p)
+  buf = ffi.cast(VERTEX_PTR, p)
   n, ni = 0, 0
   cr, cg, cb, ca, cpk = 255, 255, 255, 255, WHITE
   gmode = 0
