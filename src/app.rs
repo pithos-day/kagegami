@@ -583,7 +583,127 @@ fn draw_content(
     }
 }
 
+/// 1 フレームを描く。`draw_content` がエラーを返したら、それを出して黒で塗り、true を返す。
+fn draw_frame(
+    w: &mut Wallpaper,
+    renderer: &mut Renderer,
+    now: Instant,
+    dt: f64,
+    audio: Option<&audio::Frame>,
+) -> bool {
+    renderer.begin(w.buffer_size, w.output_size);
+    let result = draw_content(w, renderer, now, dt, audio);
+    clear_on_error(&w.name, renderer, result)
+}
+
+/// 描いた結果がエラーなら、それを出して黒で塗り、true を返す。
+fn clear_on_error(name: &str, renderer: &mut Renderer, result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(e) => {
+            report(name, e);
+            renderer.clear(0.0, 0.0, 0.0);
+            true
+        }
+    }
+}
+
+/// `draw_frame` と同じく 1 フレームを描き、その GPU 時間を測る（`--features gpu-bench`）。
+/// 決めたフレーム数を測り終えたら、`Bench::end` が結果を出して終了する。
+#[cfg(feature = "gpu-bench")]
+fn bench_frame(
+    bench: Option<&mut crate::bench::Bench>,
+    w: &mut Wallpaper,
+    renderer: &mut Renderer,
+    now: Instant,
+    dt: f64,
+    audio: Option<&audio::Frame>,
+) -> bool {
+    let Some(b) = bench else {
+        return draw_frame(w, renderer, now, dt, audio);
+    };
+    let t0 = b.start(renderer.gl());
+    renderer.begin(w.buffer_size, w.output_size);
+    let result = if b.uses_glsl() {
+        // 比較用のシェーダーは、壁紙がエラーで止まっていても描く。
+        b.draw_glsl(renderer.gl(), w.buffer_size.0, w.buffer_size.1);
+        Ok(())
+    } else {
+        draw_content(w, renderer, now, dt, audio)
+    };
+    let frame_failed = clear_on_error(&w.name, renderer, result);
+    let label = if b.uses_glsl() {
+        "glsl"
+    } else if matches!(w.content, Some(Content::Shader(_))) {
+        "shader"
+    } else {
+        "lua"
+    };
+    b.end(renderer.gl(), t0, label);
+    frame_failed
+}
+
+/// 描いたフレームを PPM に書き出す（デバッグ用）。`KAGEGAMI_DUMP_DIR` を指定したときだけ、
+/// 出力ごとに最初の 1 枚を書く。
+#[cfg(debug_assertions)]
+fn dump_frame(w: &Wallpaper, renderer: &Renderer) {
+    if let Ok(dir) = std::env::var("KAGEGAMI_DUMP_DIR") {
+        let path = format!("{dir}/{}.ppm", w.name);
+        if !std::path::Path::new(&path).exists() {
+            let _ = renderer.dump_ppm(w.buffer_size.0, w.buffer_size.1, &path);
+        }
+    }
+}
+
+/// 描いたフレームを提示し、次のフレームの合図を頼む。`frame_failed` は、このフレームで
+/// エラーが起きて黒で塗ったか。
+fn present(w: &mut Wallpaper, egl: &EglContext, qh: &QueueHandle<App>, frame_failed: bool) {
+    let surface = w.surface().clone();
+    surface.frame(qh, FrameCallbackData(surface.clone()));
+    if let Err(e) = egl.swap(w.egl_surface.as_ref().unwrap()) {
+        report(&w.name, e);
+    }
+    w.frame_pending = true;
+    w.presented = true;
+    w.stats.frame();
+    w.failed |= frame_failed;
+    w.drag.frame_rendered();
+    w.keys.frame_rendered();
+}
+
 impl Wallpaper {
+    /// Lua の壁紙に、このフレームのキー・音・マウスを渡す。
+    fn feed_lua_input(&self, audio: Option<&audio::Frame>) {
+        if let Some(Content::Lua(script)) = &self.content {
+            script.set_keys(self.keys.names_down());
+            script.set_audio(audio.unwrap_or(&audio::SILENT));
+            if let Err(e) = script.set_mouse(&self.mouse) {
+                report(&self.name, e);
+            }
+        }
+    }
+
+    /// このフレームの時刻を記録し、前のフレームからの秒数（最初のフレームは 0）を返す。
+    fn advance_clock(&mut self, now: Instant) -> f64 {
+        let dt = self
+            .last_frame
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        self.last_frame = Some(now);
+        dt
+    }
+
+    /// Lua の壁紙の GPU 時間を測るタイマーを、まだ作っていなければ作る（`--perf`）。
+    fn ensure_lua_timer(&mut self, gl: &glow::Context, egl: &EglContext) {
+        if matches!(self.content, Some(Content::Lua(_)))
+            && matches!(self.lua_timer, LuaTimer::Unchecked)
+        {
+            self.lua_timer = match GpuTimer::new(gl, |n| egl.proc_address(n)) {
+                Some(t) => LuaTimer::Ready(t),
+                None => LuaTimer::Unavailable,
+            };
+        }
+    }
+
     fn surface(&self) -> &wl_surface::WlSurface {
         self.layer.wl_surface()
     }
@@ -1291,17 +1411,8 @@ impl App {
         // 同じ render_due で描く出力は、同じ時刻の音を読む。
         let audio = self.audio.as_mut().map(|a| *a.frame(now));
         let w = &mut self.wallpapers[i];
-        if let Some(Content::Lua(script)) = &w.content {
-            script.set_keys(w.keys.names_down());
-            script.set_audio(audio.as_ref().unwrap_or(&audio::SILENT));
-            if let Err(e) = script.set_mouse(&w.mouse) {
-                report(&w.name, e);
-            }
-        }
-        let dt = w
-            .last_frame
-            .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
-        w.last_frame = Some(now);
+        w.feed_lua_input(audio.as_ref());
+        let dt = w.advance_clock(now);
 
         if let Err(e) = self.egl.make_current(w.egl_surface.as_ref().unwrap()) {
             report(&w.name, e);
@@ -1310,72 +1421,21 @@ impl App {
         let renderer = ensure_renderer(&mut self.renderer, &self.egl);
         // 読み直して使われなくなった Lua の壁紙の画像を消す（読み込むときはコンテキストが無いことがある）。
         self.lua_images.collect(renderer.gl());
-        if self.perf.is_some()
-            && matches!(w.content, Some(Content::Lua(_)))
-            && matches!(w.lua_timer, LuaTimer::Unchecked)
-        {
-            w.lua_timer = match GpuTimer::new(renderer.gl(), |n| self.egl.proc_address(n)) {
-                Some(t) => LuaTimer::Ready(t),
-                None => LuaTimer::Unavailable,
-            };
+        if self.perf.is_some() {
+            w.ensure_lua_timer(renderer.gl(), &self.egl);
         }
         #[cfg(feature = "gpu-bench")]
-        let bench_t0 = self.bench.as_ref().map(|b| b.start(renderer.gl()));
-        renderer.begin(w.buffer_size, w.output_size);
-        #[cfg(feature = "gpu-bench")]
-        let result = match self.bench.as_mut() {
-            // 比較用のシェーダーは、壁紙がエラーで止まっていても描く。
-            Some(b) if b.uses_glsl() => {
-                b.draw_glsl(renderer.gl(), w.buffer_size.0, w.buffer_size.1);
-                Ok(())
-            }
-            _ => draw_content(w, renderer, now, dt, audio.as_ref()),
-        };
+        let frame_failed = bench_frame(self.bench.as_mut(), w, renderer, now, dt, audio.as_ref());
         #[cfg(not(feature = "gpu-bench"))]
-        let result = draw_content(w, renderer, now, dt, audio.as_ref());
-        let frame_failed = match result {
-            Ok(()) => false,
-            Err(e) => {
-                report(&w.name, e);
-                renderer.clear(0.0, 0.0, 0.0);
-                true
-            }
-        };
-        #[cfg(feature = "gpu-bench")]
-        if let (Some(b), Some(t0)) = (self.bench.as_mut(), bench_t0) {
-            let label = if b.uses_glsl() {
-                "glsl"
-            } else if matches!(w.content, Some(Content::Shader(_))) {
-                "shader"
-            } else {
-                "lua"
-            };
-            b.end(renderer.gl(), t0, label);
-        }
+        let frame_failed = draw_frame(w, renderer, now, dt, audio.as_ref());
         if frame_failed && w.presented {
             // 直前のフレームを表示したまま止める。
             w.failed = true;
             return;
         }
         #[cfg(debug_assertions)]
-        if let Ok(dir) = std::env::var("KAGEGAMI_DUMP_DIR") {
-            let path = format!("{dir}/{}.ppm", w.name);
-            if !std::path::Path::new(&path).exists() {
-                let _ = renderer.dump_ppm(w.buffer_size.0, w.buffer_size.1, &path);
-            }
-        }
-
-        let surface = w.surface().clone();
-        surface.frame(qh, FrameCallbackData(surface.clone()));
-        if let Err(e) = self.egl.swap(w.egl_surface.as_ref().unwrap()) {
-            report(&w.name, e);
-        }
-        w.frame_pending = true;
-        w.presented = true;
-        w.stats.frame();
-        w.failed |= frame_failed;
-        w.drag.frame_rendered();
-        w.keys.frame_rendered();
+        dump_frame(w, renderer);
+        present(w, &self.egl, qh, frame_failed);
     }
 }
 
