@@ -979,6 +979,13 @@ mod tests {
         // 閉じた後ろにコードがあれば、そこで先頭のコメントは終わる。
         let e = lua("--[==[ x ]==] local a = 1\n-- @image bg a.png\n").unwrap_err();
         assert!(e.starts_with("2: @image must be"), "{e}");
+        // 閉じた後ろの行コメントに書いた指定は、行の頭に書いていないのでエラーにする（#148）。
+        let e = lua("--[[ x ]] -- @image bg a.png\n").unwrap_err();
+        assert_eq!(e, "1: @image must be at the start of a line");
+        let e = lua("--[[ x ]] -- @keep\n").unwrap_err();
+        assert_eq!(e, "1: @keep must be at the start of a line");
+        let e = glsl("// x\n/* x */ // @iChannel0 a.png\n").unwrap_err();
+        assert_eq!(e, "2: @iChannel0 must be at the start of a line");
         // 開きと違う数の `=` の閉じは、終わりの印ではない。
         let s = lua("--[==[ a ]] b ]=] c ]==]\n-- @image bg a.png\n").unwrap();
         assert_eq!(s[0].name, "bg");
@@ -1000,12 +1007,16 @@ mod tests {
         );
         let e = lua("--[[\n x\n]] local a = 1\n-- @image bg a.png\n").unwrap_err();
         assert!(e.starts_with("4: @image must be"), "{e}");
-        // 閉じた行の後ろが行コメントだけなら、その行は指定として読まず、エラーにもしない。
-        assert!(
-            glsl("/*\n x\n*/ // @iChannel0 a.png\nvoid f() {}\n")
-                .unwrap()
-                .is_empty()
-        );
+        // 閉じた行の後ろの行コメントに書いた指定は、行の頭に書いていないのでエラーにする（#148）。
+        let e = glsl("/*\n x\n*/ // @iChannel0 a.png\nvoid f() {}\n").unwrap_err();
+        assert_eq!(e, "3: @iChannel0 must be at the start of a line");
+        let e = lua("--[==[\n x\n]==] -- @image bg a.png\n").unwrap_err();
+        assert_eq!(e, "3: @image must be at the start of a line");
+        // 書き間違いの名前も、読む前に同じエラーにする。
+        let e = glsl("/*\n x\n*/ // @ichannel0 a.png\n").unwrap_err();
+        assert_eq!(e, "3: @ichannel0 must be at the start of a line");
+        // 指定でない行コメントなら、エラーにしない。
+        assert!(glsl("/*\n x\n*/ // @author me\n").unwrap().is_empty());
         // 閉じないまま終わるブロックコメントの中は、指定として読まない。
         assert!(glsl("/*\n// @iChannel0 a.png\n").unwrap().is_empty());
         assert!(lua("--[[\n-- @image bg a.png\n").unwrap().is_empty());
