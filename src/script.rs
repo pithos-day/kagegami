@@ -1788,24 +1788,20 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
     }
 
     #[test]
-    fn slingshot_example_launches_on_release() {
-        let src = std::fs::read_to_string("examples/slingshot.lua").unwrap();
-        let s = Script::from_source(&src, "slingshot", "A", 1, (1920, 1080)).unwrap();
-        let drag = |x, y, dragging| MouseState {
-            x,
-            y,
-            inside: true,
-            press_x: 500.0,
-            press_y: 500.0,
-            dragging,
-            ..Default::default()
+    fn fireworks_example_launches_on_release() {
+        let src = std::fs::read_to_string("examples/fireworks.lua").unwrap();
+        // 同じ種の 2 つのスクリプトを同じ時刻まで進め、片方だけでボタンを離す。
+        let quads = |release: bool| {
+            let s = Script::from_source(&src, "fireworks", "A", 1, (1920, 1080)).unwrap();
+            s.frame(1.0 / 60.0).unwrap();
+            if release {
+                s.mouse_event(MouseEvent::Released(960.0, 300.0, Button::Left))
+                    .unwrap();
+            }
+            s.frame(1.0 / 60.0).unwrap().batch.quads()
         };
-        s.set_mouse(&drag(400.0, 600.0, true)).unwrap();
-        // ドラッグ中は玉がなく、ゴムの線と押した位置の円を描く。
-        assert_eq!(s.frame(1.0 / 60.0).unwrap().batch.quads(), 3);
-        s.set_mouse(&drag(400.0, 600.0, false)).unwrap();
-        // 離すと玉が 1 つ飛ぶ（光と本体の 2 つの円）。
-        assert_eq!(s.frame(1.0 / 60.0).unwrap().batch.quads(), 2);
+        // 離すと花火が 1 つ上がる（尾の線 1 本）。
+        assert_eq!(quads(true), quads(false) + 1);
     }
 
     /// hook で止まるのはインタープリターで動いている間だけ。JIT コンパイルされたループは

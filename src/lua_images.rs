@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn load_reports_the_line_and_path_of_a_missing_image() {
-        let src = "-- @image a images/plasma.jpg\n-- @image b images/missing.png\n";
+        let src = "-- @image a images/topo.jpg\n-- @image b images/missing.png\n";
         let specs = parse(src, Syntax::Lua).unwrap().images;
         let e = Images::load(&Source::disk(), &specs, Path::new("examples/x.lua"))
             .err()
@@ -187,32 +187,32 @@ mod tests {
 
     #[test]
     fn load_keeps_the_order_and_sizes() {
-        let specs = parse("-- @image p images/plasma.jpg\n", Syntax::Lua)
+        let specs = parse("-- @image p images/topo.jpg\n", Syntax::Lua)
             .unwrap()
             .images;
         let images = Images::load(&Source::disk(), &specs, Path::new("examples/x.lua")).unwrap();
-        assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 512, 512)]);
+        assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 1920, 1080)]);
     }
 
     #[test]
     fn load_reads_images_from_a_zip() {
         use crate::source::tests::Dir;
         use crate::zipfile::test_zip::{File, build};
-        let jpg = std::fs::read("examples/images/plasma.jpg").unwrap();
-        let src = "-- @image p images/plasma.jpg\n";
+        let jpg = std::fs::read("examples/images/topo.jpg").unwrap();
+        let src = "-- @image p images/topo.jpg\n";
         let d = Dir::new("lua-zip");
         let zip = d.write(
             "w.zip",
             &build(&[
                 File::new("w/main.lua", src.as_bytes()),
-                File::new("w/images/plasma.jpg", &jpg).stored(),
+                File::new("w/images/topo.jpg", &jpg).stored(),
             ]),
         );
         let source = Source::open(&zip).unwrap();
         assert!(!source.is_shader());
         let specs = parse(src, Syntax::Lua).unwrap().images;
         let images = Images::load(&source, &specs, source.entry()).unwrap();
-        assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 512, 512)]);
+        assert_eq!(images.sizes().collect::<Vec<_>>(), [("p", 1920, 1080)]);
 
         let specs = parse("\n-- @image p ~/plasma.jpg\n", Syntax::Lua)
             .unwrap()
