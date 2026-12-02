@@ -353,68 +353,52 @@ fn items(src: &str, syntax: Syntax) -> Result<Vec<Item>, String> {
     let mut specs: Vec<Item> = Vec::new();
     // 指定済みのチャンネル（シェーダー）・画像の名前（Lua）。
     let mut names: Vec<String> = Vec::new();
-    let mut header = true;
-    // ブロックコメントの中なら、その終わりの印。
-    let mut in_block: Option<String> = None;
-    for (i, raw) in src.lines().enumerate() {
-        let line = i + 1;
-        let t = raw.trim();
-        if let Some(end) = &in_block {
-            if let Some(pos) = t.find(end.as_str()) {
-                let rest = t[pos + end.len()..].trim();
-                in_block = None;
-                if !rest.is_empty() {
-                    header = false;
-                }
+    let mut lines = src.lines().enumerate().map(|(i, raw)| (i + 1, raw.trim()));
+    // 先頭のコメント（空行・行コメント・ブロックコメント）を読む。それ以外の行で終わる。
+    while let Some((line, t)) = lines.next() {
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((end, open_len)) = block_comment_start(t, syntax) {
+            // 閉じた行の後ろに何か書いてあれば、先頭のコメントはそこで終わり、その行は確かめない。
+            // 閉じないまま終われば、ファイルの終わりまでがコメント。
+            let rest = after_close(&t[open_len..], &end)
+                .or_else(|| lines.find_map(|(_, t)| after_close(t, &end)));
+            if rest.is_some_and(|rest| !rest.is_empty()) {
+                break;
             }
             continue;
         }
-        let comment = t.strip_prefix(syntax.line_comment());
-        if header {
-            if t.is_empty() {
-                continue;
+        let Some(c) = t.strip_prefix(syntax.line_comment()) else {
+            break;
+        };
+        let Some(item) = directive(c, syntax, line)? else {
+            continue;
+        };
+        let name = match &item {
+            Item::Image(spec) => Some(spec.name.clone()),
+            Item::BufferRef(r) => Some(r.channel.to_string()),
+            Item::KeyboardRef(r) => Some(r.channel.to_string()),
+            Item::AudioRef(r) => Some(r.channel.to_string()),
+            Item::NoiseRef(r) => Some(r.channel.to_string()),
+            Item::CubemapRef(r) => Some(r.channel.to_string()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            if names.contains(&name) {
+                return Err(format!(
+                    "{line}: {} is specified twice",
+                    spec_label(&name, syntax)
+                ));
             }
-            if let Some((end, open_len)) = block_comment_start(t, syntax) {
-                // 同じ行で閉じていれば、その後ろを確かめる。
-                let body = &t[open_len..];
-                match body.find(end.as_str()) {
-                    Some(pos) => {
-                        if !body[pos + end.len()..].trim().is_empty() {
-                            header = false;
-                        }
-                    }
-                    None => in_block = Some(end),
-                }
-                continue;
-            }
-            if let Some(c) = comment {
-                if let Some(item) = directive(c, syntax, line)? {
-                    let name = match &item {
-                        Item::Image(spec) => Some(spec.name.clone()),
-                        Item::BufferRef(r) => Some(r.channel.to_string()),
-                        Item::KeyboardRef(r) => Some(r.channel.to_string()),
-                        Item::AudioRef(r) => Some(r.channel.to_string()),
-                        Item::NoiseRef(r) => Some(r.channel.to_string()),
-                        Item::CubemapRef(r) => Some(r.channel.to_string()),
-                        _ => None,
-                    };
-                    if let Some(name) = name {
-                        if names.contains(&name) {
-                            return Err(format!(
-                                "{line}: {} is specified twice",
-                                spec_label(&name, syntax)
-                            ));
-                        }
-                        names.push(name);
-                    }
-                    specs.push(item);
-                }
-                continue;
-            }
-            header = false;
+            names.push(name);
         }
-        // 先頭のコメントより後ろの指定は、書いた場所の間違いとしてエラーにする。
-        if let Some(c) = comment
+        specs.push(item);
+    }
+    // 先頭のコメントより後ろの指定は、書いた場所の間違いとしてエラーにする。
+    // ここではブロックコメントを追わないので、その中の指定もエラーになる。
+    for (line, t) in lines {
+        if let Some(c) = t.strip_prefix(syntax.line_comment())
             && let Some(name) = directive_name(c, syntax)
         {
             return Err(format!(
@@ -423,6 +407,11 @@ fn items(src: &str, syntax: Syntax) -> Result<Vec<Item>, String> {
         }
     }
     Ok(specs)
+}
+
+/// `t` に終わりの印 `end` があれば、その後ろ（前後の空白を除く）を返す。
+fn after_close<'a>(t: &'a str, end: &str) -> Option<&'a str> {
+    t.find(end).map(|pos| t[pos + end.len()..].trim())
 }
 
 fn spec_label(name: &str, syntax: Syntax) -> String {
@@ -943,6 +932,39 @@ mod tests {
         let s = glsl("/*/ x\n// @iChannel0 a.png\n*/\n// @iChannel1 b.png\n").unwrap();
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].name, "1");
+    }
+
+    #[test]
+    fn block_comments_closed_on_a_later_line() {
+        // 閉じた行の後ろにコードがあれば、そこで先頭のコメントは終わる。
+        let e = glsl("/*\n x\n*/ float a;\n// @iChannel0 a.png\n").unwrap_err();
+        assert!(
+            e.starts_with("4: @iChannel0 must be in the comments at the top"),
+            "{e}"
+        );
+        let e = lua("--[[\n x\n]] local a = 1\n-- @image bg a.png\n").unwrap_err();
+        assert!(e.starts_with("4: @image must be"), "{e}");
+        // 閉じた行の後ろが行コメントだけなら、その行は指定として読まず、エラーにもしない。
+        assert!(
+            glsl("/*\n x\n*/ // @iChannel0 a.png\nvoid f() {}\n")
+                .unwrap()
+                .is_empty()
+        );
+        // 閉じないまま終わるブロックコメントの中は、指定として読まない。
+        assert!(glsl("/*\n// @iChannel0 a.png\n").unwrap().is_empty());
+        assert!(lua("--[[\n-- @image bg a.png\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_comments_after_the_header_are_not_skipped() {
+        // 先頭のコメントより後ろでは、ブロックコメントの中の指定もエラーにする。
+        let e = glsl("void f() {}\n/*\n// @iChannel0 a.png\n*/\n").unwrap_err();
+        assert!(
+            e.starts_with("3: @iChannel0 must be in the comments at the top"),
+            "{e}"
+        );
+        let e = lua("local a = 1\n--[[\n-- @image bg a.png\n]]\n").unwrap_err();
+        assert!(e.starts_with("3: @image must be"), "{e}");
     }
 
     #[test]
