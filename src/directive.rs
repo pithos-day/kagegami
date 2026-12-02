@@ -1473,6 +1473,238 @@ mod tests {
         assert_eq!(s[1].sampler.wrap, Wrap::Repeat);
     }
 
+    /// 2 行目の指定のエラーを、行番号とラベルを含めた全文で返す。
+    fn glsl_err(line: &str) -> String {
+        glsl(&format!("// header\n{line}")).unwrap_err()
+    }
+
+    fn lua_err(line: &str) -> String {
+        lua(&format!("-- header\n{line}")).unwrap_err()
+    }
+
+    #[test]
+    fn channel_errors_keep_their_full_messages() {
+        for (src, want) in [
+            (
+                "// @iChannel4 a.png",
+                "2: unknown directive @iChannel4 (use @iChannel0 to @iChannel3)",
+            ),
+            ("// @iChannel0", "2: @iChannel0: expected a path"),
+            ("// @iChannel0 \"a.png", "2: unterminated \""),
+            (
+                "// @iChannel1 a.png nearest",
+                "2: @iChannel1: expected key=value, got \"nearest\"",
+            ),
+            (
+                "// @iChannel1 a.png filter=cubic",
+                "2: @iChannel1: unknown value \"cubic\" for filter",
+            ),
+            (
+                "// @iChannel1 a.png wrap=mirror",
+                "2: @iChannel1: unknown value \"mirror\" for wrap",
+            ),
+            (
+                "// @iChannel1 a.png vflip=yes",
+                "2: @iChannel1: unknown value \"yes\" for vflip",
+            ),
+            (
+                "// @iChannel1 a.png type=2d",
+                "2: @iChannel1: unknown value \"2d\" for type",
+            ),
+            (
+                "// @iChannel1 a.png size=2",
+                "2: @iChannel1: unknown option \"size\"",
+            ),
+            (
+                "// @iChannel1 sky.jpg type=cubemap wrap=clamp",
+                "2: @iChannel1: wrap cannot be used with a cubemap",
+            ),
+            (
+                "// @iChannel1 sky.jpg vflip=false type=cubemap",
+                "2: @iChannel1: vflip cannot be used with a cubemap",
+            ),
+            (
+                "// @iChannel2 BufferA",
+                "2: @iChannel2: unknown buffer \"BufferA\" (write bufferA; use ./BufferA for a file)",
+            ),
+            (
+                "// @iChannel2 bufferA vflip=false",
+                "2: @iChannel2: vflip cannot be used with a buffer",
+            ),
+            (
+                "// @iChannel2 bufferA type=cubemap",
+                "2: @iChannel2: type cannot be used with a buffer",
+            ),
+            (
+                "// @iChannel3 noise3d-gray",
+                "2: @iChannel3: unknown noise \"noise3d-gray\" (write noise3d-grey or noise3d-rgba; use ./noise3d-gray for a file)",
+            ),
+            (
+                "// @iChannel3 noise3d-grey vflip=false",
+                "2: @iChannel3: vflip cannot be used with noise",
+            ),
+            (
+                "// @iChannel3 noise3d-grey type=cubemap",
+                "2: @iChannel3: type cannot be used with noise",
+            ),
+            (
+                "// @iChannel1 Audio",
+                "2: @iChannel1: unknown channel \"Audio\" (write audio; use ./Audio for a file)",
+            ),
+            (
+                "// @iChannel1 audio filter=nearest",
+                "2: @iChannel1: audio takes no options, got \"filter=nearest\"",
+            ),
+        ] {
+            assert_eq!(glsl_err(src), want, "{src}");
+        }
+        for (src, want) in [
+            (
+                "-- @Image bg a.png",
+                "2: unknown directive @Image (use @image)",
+            ),
+            ("-- @image", "2: @image: expected a name and a path"),
+            ("-- @image bg", "2: @image bg: expected a path"),
+            (
+                "-- @image bg a.png nearest",
+                "2: @image bg: expected key=value, got \"nearest\"",
+            ),
+            (
+                "-- @image bg a.png filter=cubic",
+                "2: @image bg: unknown value \"cubic\" for filter",
+            ),
+            (
+                "-- @image bg a.png vflip=false",
+                "2: @image bg: unknown option \"vflip\"",
+            ),
+            (
+                "-- @image bg a.png type=cubemap",
+                "2: @image bg: unknown option \"type\"",
+            ),
+        ] {
+            assert_eq!(lua_err(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn cubemap_pass_errors_keep_their_full_messages() {
+        for (src, want) in [
+            (
+                "// @iChannel1 CubemapA",
+                "2: @iChannel1: unknown cubemap \"CubemapA\" (write cubemapA; use ./CubemapA for a file)",
+            ),
+            (
+                "// @iChannel1 cubemapA nearest",
+                "2: @iChannel1: expected key=value, got \"nearest\"",
+            ),
+            (
+                "// @iChannel1 cubemapA filter=cubic",
+                "2: @iChannel1: unknown value \"cubic\" for filter",
+            ),
+            (
+                "// @iChannel1 cubemapA wrap=clamp",
+                "2: @iChannel1: wrap cannot be used with cubemapA",
+            ),
+            (
+                "// @iChannel1 cubemapA vflip=false",
+                "2: @iChannel1: vflip cannot be used with cubemapA",
+            ),
+            (
+                "// @iChannel1 cubemapA type=cubemap",
+                "2: @iChannel1: type cannot be used with cubemapA",
+            ),
+            (
+                "// @iChannel1 cubemapA size=512",
+                "2: @iChannel1: unknown option \"size\"",
+            ),
+        ] {
+            assert_eq!(glsl_err(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn earlier_errors_win() {
+        for (src, want) in [
+            // 引数を区切る誤りは、指定の名前の誤りより先に出る。
+            ("// @iChannel9 \"a", "2: unterminated \""),
+            // オプションは書いた順に確かめる。
+            (
+                "// @iChannel1 a.png filter=cubic size=2",
+                "2: @iChannel1: unknown value \"cubic\" for filter",
+            ),
+            // バッファー・ノイズに書けないオプションは、値より先に確かめる。
+            (
+                "// @iChannel1 bufferA vflip=yes",
+                "2: @iChannel1: vflip cannot be used with a buffer",
+            ),
+            (
+                "// @iChannel1 noise3d-grey type=2d",
+                "2: @iChannel1: type cannot be used with noise",
+            ),
+            // 値の誤りは、キューブマップとの組み合わせより先に出る。
+            (
+                "// @iChannel1 sky.jpg type=cubemap wrap=mirror",
+                "2: @iChannel1: unknown value \"mirror\" for wrap",
+            ),
+            // キューブマップとの組み合わせは、wrap を vflip より先に確かめる。
+            (
+                "// @iChannel1 sky.jpg vflip=false wrap=clamp type=cubemap",
+                "2: @iChannel1: wrap cannot be used with a cubemap",
+            ),
+            // cubemapA のオプションの値は、名前より後に確かめる。
+            (
+                "// @iChannel1 cubemapA wrap=mirror",
+                "2: @iChannel1: wrap cannot be used with cubemapA",
+            ),
+        ] {
+            assert_eq!(glsl_err(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn channel_numbers_are_kept_for_each_kind() {
+        let h = parse_glsl(
+            "// @iChannel3 bufferA\n\
+             // @iChannel2 noise3d-grey\n\
+             // @iChannel1 cubemapA\n\
+             // @iChannel0 keyboard\n",
+        )
+        .unwrap();
+        assert_eq!(h.buffer_refs[0].channel, 3);
+        assert_eq!(h.noise_refs[0].channel, 2);
+        assert_eq!(h.cubemap_refs[0].channel, 1);
+        assert_eq!(h.keyboard_refs[0].channel, 0);
+    }
+
+    #[test]
+    fn lua_reads_shader_channel_names_as_files() {
+        for path in [
+            "bufferA",
+            "BufferA",
+            "Keyboard",
+            "Audio",
+            "noise3d-gray",
+            "CubemapA",
+        ] {
+            let s = lua(&format!("-- @image x {path} filter=nearest\n")).unwrap();
+            assert_eq!(
+                s,
+                vec![ImageSpec {
+                    name: "x".into(),
+                    path: path.into(),
+                    sampler: Sampler {
+                        filter: Filter::Nearest,
+                        wrap: Wrap::Clamp,
+                        vflip: false
+                    },
+                    cubemap: false,
+                    line: 1
+                }],
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn paths_resolve_from_the_wallpaper_directory() {
         let wp = Path::new("/w/walls/a.glsl");
