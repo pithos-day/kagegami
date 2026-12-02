@@ -194,6 +194,16 @@ enum LuaTimer {
     Ready(GpuTimer),
 }
 
+impl LuaTimer {
+    /// 作ったタイマー。まだ作っていないか、作れなかったときは None。
+    fn ready_mut(&mut self) -> Option<&mut GpuTimer> {
+        match self {
+            LuaTimer::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 /// 壁紙の中身。種類は起動時のファイルの拡張子で決まり、読み直しても変わらない。
 enum Content {
     Lua(Script),
@@ -398,6 +408,18 @@ impl ShaderState {
         self.timer
     }
 
+    /// キーボードと音のテクスチャーに、このフレームの入力を書き込む。キーボードの入力は、
+    /// 出力ごとに描く直前に送る（押したフレームの印が出力ごとに違うため）。
+    /// `audio` は音の中身（音を取り込んでいなければ None で、無音を書く）。
+    fn update_inputs(&self, gl: &glow::Context, keys: &Keys, audio: Option<&audio::Frame>) {
+        if let Some(t) = &self.keyboard {
+            texture::update_input(gl, t, &keys.texture());
+        }
+        if let Some(t) = &self.audio {
+            texture::update_input(gl, t, audio.unwrap_or(&audio::SILENT));
+        }
+    }
+
     /// 1 フレーム描く。前のフレームまでに測れた GPU 時間が上限を超えていたら、描かずにエラーを返す。
     fn draw(
         &mut self,
@@ -515,6 +537,45 @@ fn prepare_kept<'a>(
     Ok(k)
 }
 
+/// `@keep` の壁紙なら、前の絵を残すテクスチャーを用意して返す（`prepare_kept`）。
+/// `@keep` でなければ None を返す。読み直して `@keep` を消したときは、テクスチャーも消す。
+fn kept_for_frame<'a>(
+    keep: bool,
+    name: &str,
+    kept: &'a mut Option<KeptFrame>,
+    reset: &mut bool,
+    size: (u32, u32),
+    gl: &glow::Context,
+) -> Result<Option<&'a KeptFrame>, String> {
+    if keep {
+        return prepare_kept(name, kept, reset, size, gl).map(Some);
+    }
+    if let Some(k) = kept.take() {
+        k.delete(gl);
+    }
+    Ok(None)
+}
+
+/// Lua の壁紙の図形を描く。`timer` があれば、前のフレームまでに測れた GPU 時間を `stats` に
+/// 記録してから、このフレームの描画の GPU 時間を測り始める（`--perf`）。
+fn submit_lua(
+    renderer: &mut Renderer,
+    timer: Option<&mut GpuTimer>,
+    stats: &mut OutputStats,
+    dl: &crate::script::DrawList,
+    images: &crate::lua_images::Images,
+    kept: Option<&KeptFrame>,
+) -> Result<(), String> {
+    let Some(t) = timer else {
+        return renderer.submit(dl, images, kept);
+    };
+    stats.gpu(t.poll(renderer.gl()).as_slice());
+    t.begin(renderer.gl());
+    let r = renderer.submit(dl, images, kept);
+    t.end(renderer.gl());
+    r
+}
+
 /// 壁紙の中身を 1 フレーム描く。`dt` は前のフレームからの秒数。読み込めていないときや、
 /// エラーで止まっているときは黒で塗る。壁紙を止めるべきエラーが起きたら、そのメッセージを返す。
 /// `audio` は音のテクスチャーの中身（音を取り込んでいなければ None）。
@@ -532,49 +593,29 @@ fn draw_content(
                 w.output_size,
                 w.drag.imouse(w.output_size.1 as f32),
             );
-            // キーボードの入力は、出力ごとに描く直前に送る（押したフレームの印が出力ごとに違うため）。
-            if let Some(t) = &sh.keyboard {
-                texture::update_input(renderer.gl(), t, &w.keys.texture());
-            }
-            if let Some(t) = &sh.audio {
-                texture::update_input(renderer.gl(), t, audio.unwrap_or(&audio::SILENT));
-            }
+            sh.update_inputs(renderer.gl(), &w.keys, audio);
             sh.draw(renderer.gl(), w.buffer_size, mouse, now, dt, &mut w.stats)
         }
         Some(Content::Lua(script)) if !w.failed => {
-            let kept = if w.keep {
-                let gl = renderer.gl();
-                Some(prepare_kept(
-                    &w.name,
-                    &mut w.kept,
-                    &mut w.kept_reset,
-                    w.buffer_size,
-                    gl,
-                )?)
-            } else {
-                // 読み直して `@keep` を消したら、テクスチャーも消す。
-                if let Some(k) = w.kept.take() {
-                    k.delete(renderer.gl());
-                }
-                None
-            };
-            let timer = match &mut w.lua_timer {
-                LuaTimer::Ready(t) => Some(t),
-                _ => None,
-            };
+            let kept = kept_for_frame(
+                w.keep,
+                &w.name,
+                &mut w.kept,
+                &mut w.kept_reset,
+                w.buffer_size,
+                renderer.gl(),
+            )?;
             let t0 = Instant::now();
             let dl = script.frame(dt.min(MAX_LUA_DT))?;
             w.stats.lua(t0.elapsed(), dl.quads());
-            match timer {
-                Some(t) => {
-                    w.stats.gpu(t.poll(renderer.gl()).as_slice());
-                    t.begin(renderer.gl());
-                    let r = renderer.submit(&dl, script.images(), kept);
-                    t.end(renderer.gl());
-                    r
-                }
-                None => renderer.submit(&dl, script.images(), kept),
-            }
+            submit_lua(
+                renderer,
+                w.lua_timer.ready_mut(),
+                &mut w.stats,
+                &dl,
+                script.images(),
+                kept,
+            )
         }
         _ => {
             renderer.clear(0.0, 0.0, 0.0);
