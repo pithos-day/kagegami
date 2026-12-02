@@ -1284,13 +1284,35 @@ mod tests {
         let check = r#"
             local names = { "io", "os", "require", "package", "debug", "ffi", "jit", "coroutine",
                 "dofile", "loadfile", "load", "loadstring", "getfenv", "setfenv",
-                "collectgarbage", "module" }
+                "collectgarbage", "module", "gcinfo", "newproxy" }
             for _, n in ipairs(names) do
                 assert(_G[n] == nil, n .. " should be nil")
             end
             assert(string.dump == nil, "string.dump should be nil")
         "#;
         s.lua.load(check).exec().unwrap();
+    }
+
+    #[test]
+    fn screen_exposes_size_and_output() {
+        let s = run(r#"
+            assert(screen.w == 800 and screen.h == 600, "screen size")
+            assert(screen.output == "TEST-1", "screen.output")
+        "#);
+        assert!(s.is_ok(), "{:?}", s.err());
+    }
+
+    /// `print` は LuaJIT の組み込み（stdout に書く）から、出力名を付けて stderr に書く関数に置き換える。
+    /// 何を渡してもエラーにしない（文字列にできない値は `?` にする）。stderr に書いた内容は確かめていない。
+    #[test]
+    fn print_is_replaced_and_accepts_any_value() {
+        let s = run(r#"
+            assert(not tostring(print):find("builtin"), tostring(print))
+            print()
+            print(nil, 1, 2.5, true, "a", {}, print)
+            print(setmetatable({}, { __tostring = function() error("boom") end }))
+        "#);
+        assert!(s.is_ok(), "{:?}", s.err());
     }
 
     #[test]
