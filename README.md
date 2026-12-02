@@ -42,9 +42,9 @@ kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ove
 ```sh
 kagegami examples/geometry.lua          # 全出力に描画する
 kagegami -o DP-1 examples/geometry.lua  # DP-1 だけに描画する
-kagegami examples/waves.glsl            # GLSL の壁紙
-kagegami examples/ink                   # バッファーを使う GLSL の壁紙（ディレクトリ）
-kagegami ink.zip                        # 同じものを zip にしたもの
+kagegami examples/aurora.glsl           # GLSL の壁紙
+kagegami examples/reaction              # バッファーを使う GLSL の壁紙（ディレクトリ）
+kagegami reaction.zip                   # 同じものを zip にしたもの
 ```
 
 ## 開発

@@ -55,12 +55,12 @@ end
 `rect` は `angle` を渡したときだけ、縁にアンチエイリアスを付けて描く（値が 0 でも）。
 `angle` を省くと、今までどおり縁にアンチエイリアスを付けずに描く。
 そのため、座標が整数でないときは `rect(x, y, w, h)` と `rect(x, y, w, h, 0)` の縁の見た目が少し違う（後者がわずかにぼやける）。
-回転させる矩形は、角度が 0 を通るときも見た目が変わらないように、常に `angle` を渡すとよい。例は `examples/tiles.lua`。
+回転させる矩形は、角度が 0 を通るときも見た目が変わらないように、常に `angle` を渡すとよい。例は `examples/garden.lua`。
 `rotate` を呼んだ変換の下では、`angle` を渡さなくても、0 を渡したのと同じに描く（下の「座標変換」を参照）。
 
 角度はどれもラジアンで、0 が右、正の向きが画面上で時計回り（y が下向きのため）。
 `ellipse` は、半径のどちらかが 0 以下か NaN なら何も描かない。
-`ellipse`・`arc`・`triangle`・`polygon` の縁には、アンチエイリアスを付ける。例は `examples/shapes.lua`。
+`ellipse`・`arc`・`triangle`・`polygon` の縁には、アンチエイリアスを付ける。例は `examples/garden.lua`。
 
 描画関数に、表に書いた数より多い引数を渡すとエラーになる（`circle: too many arguments (max 3)` など）。
 後ろに付いた `nil` は数えないので、`rect(x, y, w, h, nil)` は `rect(x, y, w, h)` と同じ。途中の `nil`（`rect(x, y, w, h, nil, 1)` など）はエラーになる。
@@ -91,7 +91,7 @@ polygon(unpack(t))  -- テーブルの頂点は unpack で渡す
 ### グラデーション
 
 `gradient` と `radial` は、色の指定の 1 つとして、それ以降に描く図形の色をグラデーションにする。
-`color` の色を始まりの色に、引数の色を終わりの色にする。
+`color` の色を始まりの色に、引数の色を終わりの色にする。例は `examples/garden.lua`。
 
 ```lua
 color(1, 0.5, 0)                          -- 始まりの色
@@ -112,7 +112,7 @@ circle(400, 300, 100)
 
 ### 座標変換
 
-LÖVE の `love.graphics` と同じ形で、描画関数の座標に変換（平行移動・回転・拡大縮小）を掛けられる。例は `examples/transform.lua`。
+LÖVE の `love.graphics` と同じ形で、描画関数の座標に変換（平行移動・回転・拡大縮小）を掛けられる。例は `examples/tree.lua`。
 
 ```lua
 function draw()
@@ -148,7 +148,7 @@ end
 
 ## 画像
 
-ファイルの先頭のコメントに `@image 名前 パス` で画像を指定し、描画関数ではその名前で指す。例は `examples/mosaic.lua`。
+ファイルの先頭のコメントに `@image 名前 パス` で画像を指定し、描画関数ではその名前で指す。例は `examples/lens.lua`。
 
 ```lua
 -- @image photo photo.jpg
@@ -184,7 +184,7 @@ end
 ## 前の絵を残す
 
 ファイルの先頭のコメントに `-- @keep` と書くと、前のフレームの絵を残す。`clear` を呼ばなかったフレームは、前のフレームの絵の上に描く。
-残像・軌跡や、少しずつ描き足す表現に使う。例は `examples/trails.lua`。
+残像・軌跡や、少しずつ描き足す表現に使う。例は `examples/fireworks.lua`。
 
 ```lua
 -- @keep
@@ -220,11 +220,11 @@ end
 `press_x`・`press_y`・`dragging` は、GLSL の壁紙の `iMouse` と同じくボタンを区別しない。
 左・右・中・4・5 のどれを押してもドラッグを始め直し、どれかを離すとドラッグが切れる。
 座標は `mouse.x`・`mouse.y` と同じく左上が原点（`iMouse` と違い y を反転しない）。
-例は `examples/slingshot.lua`。
+例は `examples/fireworks.lua`。
 
 ## キーボード
 
-`keyboard.down(name)` で、そのキーを押しているかを読む。例は `examples/keys.lua`。
+`keyboard.down(name)` で、そのキーを押しているかを読む。例は `examples/piano.lua`。
 
 ```lua
 function update(dt)
@@ -260,7 +260,7 @@ end
 
 ## 音
 
-`audio.spectrum(i)`・`audio.wave(i)` で、PC で鳴っている音（既定の出力のモニター）のスペクトルと波形を読む。例は `examples/audio.lua`。
+`audio.spectrum(i)`・`audio.wave(i)` で、PC で鳴っている音（既定の出力のモニター）のスペクトルと波形を読む。例は `examples/equalizer.lua`。
 
 ```lua
 function draw()
@@ -285,7 +285,7 @@ end
 
 ## 時刻
 
-`date()` は、呼んだ時点のローカル時刻を表で返す。表の形は Lua の `os.date("*t")` と同じで、1 秒未満の値（`frac`）と UTC からのずれ（`utcoff`）を足してある。`load()` の中でも使える。例は `examples/clock.lua`。
+`date()` は、呼んだ時点のローカル時刻を表で返す。表の形は Lua の `os.date("*t")` と同じで、1 秒未満の値（`frac`）と UTC からのずれ（`utcoff`）を足してある。`load()` の中でも使える。例は `examples/dial.lua`。
 
 ```lua
 function draw()
@@ -315,7 +315,7 @@ end
 ## ノイズ
 
 `noise(x)`・`noise(x, y)`・`noise(x, y, z)`・`noise(x, y, z, w)` は、なめらかに変わる 0〜1 の値（ノイズ）を返す。
-LÖVE の `love.math.noise` と同じ値で、1・2 次元は simplex ノイズ、3・4 次元は Perlin ノイズ。図形の位置や色をゆらすのに使う。
+LÖVE の `love.math.noise` と同じ値で、1・2 次元は simplex ノイズ、3・4 次元は Perlin ノイズ。図形の位置や色をゆらすのに使う。例は `examples/garden.lua`。
 
 ```lua
 local t = 0
