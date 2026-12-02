@@ -561,89 +561,159 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
         return file_decl(name, args, line).map(Some);
     }
     if syntax == Syntax::Lua && lower.starts_with("keep") {
-        if name != "keep" {
-            return Err(err(format!("unknown directive @{name} (use @keep)")));
-        }
-        if let Some(extra) = args.first() {
-            return Err(err(format!("@keep: unexpected argument {extra:?}")));
-        }
-        return Ok(Some(Item::Keep(line)));
+        return keep_decl(name, &args)
+            .map(|()| Some(Item::Keep(line)))
+            .map_err(err);
     }
     let mut args = args.into_iter();
-    let spec_name = match syntax {
+    let spec_name = spec_name(name, syntax, &mut args).map_err(err)?;
+    let label = spec_label(&spec_name, syntax);
+    let err = |msg: String| format!("{line}: {label}: {msg}");
+    let path = args.next().ok_or_else(|| err("expected a path".into()))?;
+    let target = channel_target(&path, syntax).map_err(err)?;
+    // シェーダーの spec_name は "0"〜"3" なので、そのままチャンネルの番号になる。
+    let channel = spec_name.parse().unwrap_or(0);
+    Ok(Some(match target {
+        Target::CubemapPass => cubemap_ref(&label, channel, args, line)?,
+        Target::Keyboard => {
+            no_options(&path, args).map_err(err)?;
+            Item::KeyboardRef(KeyboardRef { channel, line })
+        }
+        Target::Audio => {
+            no_options(&path, args).map_err(err)?;
+            Item::AudioRef(AudioRef { channel, line })
+        }
+        Target::Buffer(buffer) => {
+            let (sampler, _) = sampler_options(target, syntax, args).map_err(err)?;
+            Item::BufferRef(BufferRef {
+                channel,
+                buffer,
+                sampler,
+                line,
+            })
+        }
+        Target::Noise(noise) => {
+            let (sampler, _) = sampler_options(target, syntax, args).map_err(err)?;
+            Item::NoiseRef(NoiseRef {
+                channel,
+                noise,
+                sampler,
+                line,
+            })
+        }
+        Target::Image => {
+            let (sampler, cubemap) = sampler_options(target, syntax, args).map_err(err)?;
+            Item::Image(ImageSpec {
+                name: spec_name,
+                path,
+                sampler,
+                cubemap,
+                line,
+            })
+        }
+    }))
+}
+
+/// `keyboard`・`audio` には、オプションを書けない。
+fn no_options(path: &str, mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    match args.next() {
+        Some(opt) => Err(format!("{path} takes no options, got {opt:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Lua の `@keep` を確かめる。引数は書けない。
+fn keep_decl(name: &str, args: &[String]) -> Result<(), String> {
+    if name != "keep" {
+        return Err(format!("unknown directive @{name} (use @keep)"));
+    }
+    if let Some(extra) = args.first() {
+        return Err(format!("@keep: unexpected argument {extra:?}"));
+    }
+    Ok(())
+}
+
+/// シェーダーはチャンネルの番号（"0"〜"3"）、Lua は `@image` の後ろに書いた画像の名前。
+fn spec_name(
+    name: &str,
+    syntax: Syntax,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    match syntax {
         Syntax::Glsl => match name.strip_prefix("iChannel") {
-            Some(n @ ("0" | "1" | "2" | "3")) => n.to_string(),
-            _ => {
-                return Err(err(format!(
-                    "unknown directive @{name} (use @iChannel0 to @iChannel3)"
-                )));
-            }
+            Some(n @ ("0" | "1" | "2" | "3")) => Ok(n.to_string()),
+            _ => Err(format!(
+                "unknown directive @{name} (use @iChannel0 to @iChannel3)"
+            )),
         },
         Syntax::Lua => {
             if name != "image" {
-                return Err(err(format!("unknown directive @{name} (use @image)")));
+                return Err(format!("unknown directive @{name} (use @image)"));
             }
             args.next()
-                .ok_or_else(|| err("@image: expected a name and a path".into()))?
-        }
-    };
-    let label = spec_label(&spec_name, syntax);
-    let path = args
-        .next()
-        .ok_or_else(|| err(format!("{label}: expected a path")))?;
-    let buffer = match syntax {
-        Syntax::Glsl => buffer_index(&path).map_err(|e| err(format!("{label}: {e}")))?,
-        Syntax::Lua => None,
-    };
-    let noise = match syntax {
-        Syntax::Glsl => noise_name(&path).map_err(|e| err(format!("{label}: {e}")))?,
-        Syntax::Lua => None,
-    };
-    let cube_pass = match syntax {
-        Syntax::Glsl => is_cubemap(&path).map_err(|e| err(format!("{label}: {e}")))?,
-        Syntax::Lua => false,
-    };
-    if cube_pass {
-        return cubemap_ref(&label, spec_name.parse().unwrap_or(0), args, line).map(Some);
-    }
-    if syntax == Syntax::Glsl && buffer.is_none() && noise.is_none() {
-        let channel = spec_name.parse().unwrap_or(0);
-        for name in [KEYBOARD, AUDIO] {
-            if path == name {
-                if let Some(opt) = args.next() {
-                    return Err(err(format!(
-                        "{label}: {name} takes no options, got {opt:?}"
-                    )));
-                }
-                return Ok(Some(if name == KEYBOARD {
-                    Item::KeyboardRef(KeyboardRef { channel, line })
-                } else {
-                    Item::AudioRef(AudioRef { channel, line })
-                }));
-            }
-            // `Keyboard` のような書き間違いは、画像のファイルとして探さずにエラーにする。
-            if path.eq_ignore_ascii_case(name) {
-                return Err(err(format!(
-                    "{label}: unknown channel {path:?} (write {name}; use ./{path} for a file)"
-                )));
-            }
+                .ok_or_else(|| "@image: expected a name and a path".into())
         }
     }
-    // Lua の画像は 1 枚の絵として置くことが多いので、拡大したときに反対側の端が縁に混ざらないよう
-    // clamp を既定にする（#36）。
-    let mut sampler = match buffer {
+}
+
+/// `@iChannelN`・`@image` の参照先。
+#[derive(Clone, Copy)]
+enum Target {
+    Buffer(usize),
+    Noise(Noise),
+    /// `cubemapA`（#72）。
+    CubemapPass,
+    Keyboard,
+    Audio,
+    /// 画像のファイル。
+    Image,
+}
+
+/// パスから参照先を決める。Lua の壁紙では、どれも画像のファイルの名前として読む。
+fn channel_target(path: &str, syntax: Syntax) -> Result<Target, String> {
+    if syntax == Syntax::Lua {
+        return Ok(Target::Image);
+    }
+    if let Some(i) = buffer_index(path)? {
+        return Ok(Target::Buffer(i));
+    }
+    if let Some(n) = noise_name(path)? {
+        return Ok(Target::Noise(n));
+    }
+    if is_cubemap(path)? {
+        return Ok(Target::CubemapPass);
+    }
+    for (name, target) in [(KEYBOARD, Target::Keyboard), (AUDIO, Target::Audio)] {
+        if path == name {
+            return Ok(target);
+        }
+        // `Keyboard` のような書き間違いは、画像のファイルとして探さずにエラーにする。
+        if path.eq_ignore_ascii_case(name) {
+            return Err(format!(
+                "unknown channel {path:?} (write {name}; use ./{path} for a file)"
+            ));
+        }
+    }
+    Ok(Target::Image)
+}
+
+/// 参照先ごとの読み方の既定値。
+fn default_sampler(target: Target, syntax: Syntax) -> Sampler {
+    match target {
         // Shadertoy でバッファーを選んだときの既定（#57）。
-        Some(_) => Sampler {
+        Target::Buffer(_) => Sampler {
             filter: Filter::Linear,
             wrap: Wrap::Clamp,
             vflip: false,
         },
         // ノイズの既定は mipmap・repeat（#70）。
-        None if noise.is_some() => Sampler {
+        Target::Noise(_) => Sampler {
             vflip: false,
             ..Sampler::default()
         },
-        None => Sampler {
+        // Lua の画像は 1 枚の絵として置くことが多いので、拡大したときに反対側の端が縁に混ざらないよう
+        // clamp を既定にする（#36）。
+        _ => Sampler {
             wrap: match syntax {
                 Syntax::Glsl => Wrap::Repeat,
                 Syntax::Lua => Wrap::Clamp,
@@ -651,25 +721,27 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
             vflip: syntax == Syntax::Glsl,
             ..Sampler::default()
         },
-    };
+    }
+}
+
+/// バッファー・ノイズ・画像の `key=value` のオプションを読む。読み方と、`type=cubemap` かを返す。
+fn sampler_options(
+    target: Target,
+    syntax: Syntax,
+    args: impl Iterator<Item = String>,
+) -> Result<(Sampler, bool), String> {
+    let buffer = matches!(target, Target::Buffer(_));
+    let noise = matches!(target, Target::Noise(_));
+    let mut sampler = default_sampler(target, syntax);
     let mut cubemap = false;
     // キューブマップでは wrap と vflip を書けない。オプションの順番を問わないように、最後に確かめる。
     let mut wrote_wrap = false;
     let mut wrote_vflip = false;
     for opt in args {
-        let (key, value) = opt
-            .split_once('=')
-            .ok_or_else(|| err(format!("{label}: expected key=value, got {opt:?}")))?;
-        let bad = || err(format!("{label}: unknown value {value:?} for {key}"));
+        let (key, value) = split_option(&opt)?;
+        let bad = || unknown_value(key, value);
         match key {
-            "filter" => {
-                sampler.filter = match value {
-                    "nearest" => Filter::Nearest,
-                    "linear" => Filter::Linear,
-                    "mipmap" => Filter::Mipmap,
-                    _ => return Err(bad()),
-                }
-            }
+            "filter" => sampler.filter = filter_value(value).ok_or_else(bad)?,
             "wrap" => {
                 wrote_wrap = true;
                 sampler.wrap = match value {
@@ -678,12 +750,8 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
                     _ => return Err(bad()),
                 }
             }
-            "vflip" if buffer.is_some() => {
-                return Err(err(format!("{label}: vflip cannot be used with a buffer")));
-            }
-            "vflip" if noise.is_some() => {
-                return Err(err(format!("{label}: vflip cannot be used with noise")));
-            }
+            "vflip" if buffer => return Err("vflip cannot be used with a buffer".into()),
+            "vflip" if noise => return Err("vflip cannot be used with noise".into()),
             "vflip" if syntax == Syntax::Glsl => {
                 wrote_vflip = true;
                 sampler.vflip = match value {
@@ -692,57 +760,51 @@ fn directive(comment: &str, syntax: Syntax, line: usize) -> Result<Option<Item>,
                     _ => return Err(bad()),
                 }
             }
-            "type" if buffer.is_some() => {
-                return Err(err(format!("{label}: type cannot be used with a buffer")));
-            }
-            "type" if noise.is_some() => {
-                return Err(err(format!("{label}: type cannot be used with noise")));
-            }
+            "type" if buffer => return Err("type cannot be used with a buffer".into()),
+            "type" if noise => return Err("type cannot be used with noise".into()),
             "type" if syntax == Syntax::Glsl => {
                 cubemap = match value {
                     "cubemap" => true,
                     _ => return Err(bad()),
                 }
             }
-            _ => return Err(err(format!("{label}: unknown option {key:?}"))),
+            _ => return Err(format!("unknown option {key:?}")),
         }
     }
     if cubemap {
         // 面の境目は常につながる（GLES 3.0）ので wrap は描画に影響しない。vflip は Shadertoy の
         // キューブマップにない。どちらも、書いたら値によらずエラーにする（#68）。
         if wrote_wrap {
-            return Err(err(format!("{label}: wrap cannot be used with a cubemap")));
+            return Err("wrap cannot be used with a cubemap".into());
         }
         if wrote_vflip {
-            return Err(err(format!("{label}: vflip cannot be used with a cubemap")));
+            return Err("vflip cannot be used with a cubemap".into());
         }
         // 画像の上を +Y にする向きは、変換のシェーダーで決める。デコードした画像は反転しない。
         sampler.wrap = Wrap::Clamp;
         sampler.vflip = false;
     }
-    if let Some(buffer) = buffer {
-        return Ok(Some(Item::BufferRef(BufferRef {
-            channel: spec_name.parse().unwrap_or(0),
-            buffer,
-            sampler,
-            line,
-        })));
+    Ok((sampler, cubemap))
+}
+
+/// オプションを `key` と `value` に分ける。
+fn split_option(opt: &str) -> Result<(&str, &str), String> {
+    opt.split_once('=')
+        .ok_or_else(|| format!("expected key=value, got {opt:?}"))
+}
+
+fn unknown_value(key: &str, value: &str) -> String {
+    format!("unknown value {value:?} for {key}")
+}
+
+/// `filter=` の値。
+fn filter_value(value: &str) -> Option<Filter> {
+    match value {
+        "nearest" => Some(Filter::Nearest),
+        "linear" => Some(Filter::Linear),
+        "mipmap" => Some(Filter::Mipmap),
+        _ => None,
     }
-    if let Some(noise) = noise {
-        return Ok(Some(Item::NoiseRef(NoiseRef {
-            channel: spec_name.parse().unwrap_or(0),
-            noise,
-            sampler,
-            line,
-        })));
-    }
-    Ok(Some(Item::Image(ImageSpec {
-        name: spec_name,
-        path,
-        sampler,
-        cubemap,
-        line,
-    })))
 }
 
 /// `@iChannelN cubemapA` のオプションを読む。書けるのは filter だけで、既定は linear（#72）。
@@ -761,17 +823,11 @@ fn cubemap_ref(
         vflip: false,
     };
     for opt in args {
-        let (key, value) = opt
-            .split_once('=')
-            .ok_or_else(|| err(format!("expected key=value, got {opt:?}")))?;
+        let (key, value) = split_option(&opt).map_err(err)?;
         match key {
             "filter" => {
-                sampler.filter = match value {
-                    "nearest" => Filter::Nearest,
-                    "linear" => Filter::Linear,
-                    "mipmap" => Filter::Mipmap,
-                    _ => return Err(err(format!("unknown value {value:?} for {key}"))),
-                }
+                sampler.filter =
+                    filter_value(value).ok_or_else(|| err(unknown_value(key, value)))?
             }
             "wrap" | "vflip" | "type" => {
                 return Err(err(format!("{key} cannot be used with {CUBEMAP_NAME}")));
