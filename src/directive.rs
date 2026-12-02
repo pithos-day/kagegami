@@ -360,14 +360,21 @@ fn items(src: &str, syntax: Syntax) -> Result<Vec<Item>, String> {
             continue;
         }
         if let Some((end, open_len)) = block_comment_start(t, syntax) {
-            // 閉じた行の後ろに何か書いてあれば、先頭のコメントはそこで終わり、その行は確かめない。
+            // 閉じた行の後ろに何か書いてあれば、先頭のコメントはそこで終わる。
             // 閉じないまま終われば、ファイルの終わりまでがコメント。
             let rest = after_close(&t[open_len..], &end)
-                .or_else(|| lines.find_map(|(_, t)| after_close(t, &end)));
-            if rest.is_some_and(|rest| !rest.is_empty()) {
-                break;
+                .map(|rest| (line, rest))
+                .or_else(|| lines.find_map(|(line, t)| Some((line, after_close(t, &end)?))));
+            let Some((line, rest)) = rest.filter(|(_, rest)| !rest.is_empty()) else {
+                continue;
+            };
+            // 後ろの行コメントに書いた指定は、行の頭に書いていないのでエラーにする。
+            if let Some(c) = rest.strip_prefix(syntax.line_comment())
+                && let Some(name) = directive_name(c, syntax)
+            {
+                return Err(format!("{line}: @{name} must be at the start of a line"));
             }
-            continue;
+            break;
         }
         let Some(c) = t.strip_prefix(syntax.line_comment()) else {
             break;
