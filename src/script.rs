@@ -668,6 +668,124 @@ fn install_prelude(
     Ok((host.get("begin")?, host.get("finish")?))
 }
 
+/// JIT コンパイラーが有効かを返す。無効なら警告を出す。
+fn check_jit(lua: &Lua) -> mlua::Result<bool> {
+    let jit: Table = lua.globals().get("jit")?;
+    let jit_enabled: bool = jit.get::<Function>("status")?.call(())?;
+    if !jit_enabled {
+        crate::stderr::elog!("kagegami: warning: LuaJIT JIT compiler is disabled");
+    }
+    Ok(jit_enabled)
+}
+
+/// サンドボックス: `string.dump` を消し、関数をバイトコードにできないようにする。
+fn remove_string_dump(lua: &Lua) -> mlua::Result<()> {
+    let string: Table = lua.globals().get("string")?;
+    string.raw_set("dump", mlua::Nil)
+}
+
+/// 出力ごと・読み直すごとに乱数を変える（スクリプトが種を選ばなくても違う並びになるように）。
+fn seed_random(lua: &Lua, seed: u64) -> mlua::Result<()> {
+    let math: Table = lua.globals().get("math")?;
+    math.get::<Function>("randomseed")?
+        .call::<()>((seed % (1 << 52)) as f64)
+}
+
+/// print は stderr に出力名付きで出す。
+fn install_print(lua: &Lua, output: &str) -> mlua::Result<()> {
+    let prefix = format!("[{output}]");
+    lua.globals().set(
+        "print",
+        lua.create_function(move |_, args: mlua::Variadic<mlua::Value>| {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|v| v.to_string().unwrap_or_else(|_| "?".into()))
+                .collect();
+            crate::stderr::elog!("{prefix} {}", parts.join("\t"));
+            Ok(())
+        })?,
+    )
+}
+
+/// `noise` を置く。グローバルの `ffi` を使うので、`remove_globals` より前に呼ぶ。
+fn install_noise(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+    g.set("noise", crate::lua_noise::lua_function(lua, g.get("ffi")?)?)
+}
+
+/// サンドボックス: `REMOVED_GLOBALS` を消す。グローバルの `ffi`・`jit` を読む処理（prelude・`noise`・
+/// テスト用の `TEST_JIT`）の後に呼ぶ。
+fn remove_globals(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+    for name in REMOVED_GLOBALS {
+        g.raw_set(*name, mlua::Nil)?;
+    }
+    Ok(())
+}
+
+/// `screen` の表を作ってグローバルに置き、返す。
+fn install_screen(lua: &Lua, output: &str, screen_size: (u32, u32)) -> mlua::Result<Table> {
+    let screen = lua.create_table()?;
+    screen.set("w", screen_size.0)?;
+    screen.set("h", screen_size.1)?;
+    screen.set("output", output)?;
+    lua.globals().set("screen", &screen)?;
+    Ok(screen)
+}
+
+/// `keyboard` の表を置き、`KeyboardState` を用意する。
+fn install_keyboard(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(KeyboardState::default());
+    let keyboard = lua.create_table()?;
+    keyboard.set("down", lua.create_function(keyboard_down)?)?;
+    lua.globals().set("keyboard", &keyboard)
+}
+
+/// `keyboard.down(name)`: キー `name` を押しているか。
+fn keyboard_down(lua: &Lua, name: mlua::Value) -> mlua::Result<bool> {
+    let name = match &name {
+        mlua::Value::String(s) => s.to_str()?.to_string(),
+        v => {
+            return Err(mlua::Error::runtime(format!(
+                "keyboard.down: expected a key name, got {}",
+                v.type_name()
+            )));
+        }
+    };
+    if !crate::keyboard::is_key_name(&name) {
+        return Err(mlua::Error::runtime(format!(
+            "keyboard.down: unknown key name {name:?}"
+        )));
+    }
+    let mut k = lua.app_data_mut::<KeyboardState>().unwrap();
+    k.used = true;
+    Ok(k.down.contains(&name.as_str()))
+}
+
+/// `audio` の表を置き、`AudioState` を用意する。
+fn install_audio(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(AudioState {
+        frame: crate::audio::SILENT,
+        used: false,
+    });
+    let audio = lua.create_table()?;
+    audio.set("spectrum", audio_reader(lua, "spectrum", 0)?)?;
+    audio.set("wave", audio_reader(lua, "wave", crate::audio::WIDTH)?)?;
+    lua.globals().set("audio", &audio)
+}
+
+/// 無限ループ対策。`Deadline` を過ぎたらエラーにする。JIT コンパイルされたコードでは呼ばれないことが
+/// あるので、最終的な歯止めは main 側の watchdog が担う。
+fn install_time_limit_hook(lua: &Lua) -> mlua::Result<()> {
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
+        |lua, _| match lua.app_data_ref::<Deadline>() {
+            Some(d) if Instant::now() > d.0 => Err(mlua::Error::runtime("time limit exceeded")),
+            _ => Ok(VmState::Continue),
+        },
+    )
+}
+
 impl Script {
     /// 画像を指定しない壁紙（テスト用）。
     #[cfg(test)]
@@ -742,102 +860,31 @@ impl Script {
             buf: std::ptr::null_mut(),
             n: 0,
         }));
-        let g = lua.globals();
-        let jit: Table = g.get("jit")?;
-        let jit_enabled: bool = jit.get::<Function>("status")?.call(())?;
-        if !jit_enabled {
-            crate::stderr::elog!("kagegami: warning: LuaJIT JIT compiler is disabled");
-        }
-        let string: Table = g.get("string")?;
-        string.raw_set("dump", mlua::Nil)?;
-
-        // 出力ごと・読み直すごとに乱数を変える（スクリプトが種を選ばなくても違う並びになるように）。
-        let math: Table = g.get("math")?;
-        math.get::<Function>("randomseed")?
-            .call::<()>((seed % (1 << 52)) as f64)?;
-
-        // print は stderr に出力名付きで出す。
-        let prefix = format!("[{output}]");
-        g.set(
-            "print",
-            lua.create_function(move |_, args: mlua::Variadic<mlua::Value>| {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|v| v.to_string().unwrap_or_else(|_| "?".into()))
-                    .collect();
-                crate::stderr::elog!("{prefix} {}", parts.join("\t"));
-                Ok(())
-            })?,
-        )?;
+        // テストのときだけ `Self::jit_enabled` に残す。
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let jit_enabled = check_jit(&lua)?;
+        remove_string_dump(&lua)?;
+        seed_random(&lua, seed)?;
+        install_print(&lua, output)?;
 
         lua.set_app_data(DrawList::default());
         lua.app_data_mut::<DrawList>()
             .unwrap()
             .restart_shapes(shapes.get());
-
         let (begin, finish) = install_prelude(&lua, shapes.get(), image_buf_ptr, &images)?;
-        g.set(
-            "noise",
-            crate::lua_noise::lua_function(&lua, g.get("ffi")?)?,
-        )?;
+        install_noise(&lua)?;
         // テスト用（#142）: `jit` の表を、スクリプトから届かない registry に残す（`test_jit_off`）。
         #[cfg(test)]
-        lua.set_named_registry_value(TEST_JIT, g.get::<Table>("jit")?)?;
-        for name in REMOVED_GLOBALS {
-            g.raw_set(*name, mlua::Nil)?;
-        }
+        lua.set_named_registry_value(TEST_JIT, lua.globals().get::<Table>("jit")?)?;
+        remove_globals(&lua)?;
 
-        let screen = lua.create_table()?;
-        screen.set("w", screen_size.0)?;
-        screen.set("h", screen_size.1)?;
-        screen.set("output", output)?;
-        g.set("screen", &screen)?;
+        let screen = install_screen(&lua, output, screen_size)?;
         let mouse = lua.create_table()?;
-        g.set("mouse", &mouse)?;
-        lua.set_app_data(KeyboardState::default());
-        let keyboard = lua.create_table()?;
-        keyboard.set(
-            "down",
-            lua.create_function(|lua, name: mlua::Value| {
-                let name = match &name {
-                    mlua::Value::String(s) => s.to_str()?.to_string(),
-                    v => {
-                        return Err(mlua::Error::runtime(format!(
-                            "keyboard.down: expected a key name, got {}",
-                            v.type_name()
-                        )));
-                    }
-                };
-                if !crate::keyboard::is_key_name(&name) {
-                    return Err(mlua::Error::runtime(format!(
-                        "keyboard.down: unknown key name {name:?}"
-                    )));
-                }
-                let mut k = lua.app_data_mut::<KeyboardState>().unwrap();
-                k.used = true;
-                Ok(k.down.contains(&name.as_str()))
-            })?,
-        )?;
-        g.set("keyboard", &keyboard)?;
-        lua.set_app_data(AudioState {
-            frame: crate::audio::SILENT,
-            used: false,
-        });
-        let audio = lua.create_table()?;
-        audio.set("spectrum", audio_reader(&lua, "spectrum", 0)?)?;
-        audio.set("wave", audio_reader(&lua, "wave", crate::audio::WIDTH)?)?;
-        g.set("audio", &audio)?;
-        g.set("date", lua.create_function(lua_date)?)?;
-
-        // 無限ループ対策。JIT コンパイルされたコードでは呼ばれないことがあるので、
-        // 最終的な歯止めは main 側の watchdog が担う。
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
-            |lua, _| match lua.app_data_ref::<Deadline>() {
-                Some(d) if Instant::now() > d.0 => Err(mlua::Error::runtime("time limit exceeded")),
-                _ => Ok(VmState::Continue),
-            },
-        )?;
+        lua.globals().set("mouse", &mouse)?;
+        install_keyboard(&lua)?;
+        install_audio(&lua)?;
+        lua.globals().set("date", lua.create_function(lua_date)?)?;
+        install_time_limit_hook(&lua)?;
 
         let s = Self {
             lua,
