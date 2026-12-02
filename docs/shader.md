@@ -37,7 +37,7 @@ Shadertoy の `iChannelTime`・`iSampleRate` はない。使うシェーダー�
 
 ## 画像
 
-ファイルの先頭のコメントに `@iChannel0`〜`@iChannel3` で画像を指定する。例は `examples/flow.glsl`。
+ファイルの先頭のコメントに `@iChannel0`〜`@iChannel3` で画像を指定する。例は `examples/stained.glsl`。
 
 ```glsl
 // @iChannel0 photo.jpg
@@ -69,7 +69,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## バッファーと Common
 
-Shadertoy の Buffer A〜D と Common のタブを、それぞれ別のファイルに書く。Image のファイル（kagegami に渡すファイル。ディレクトリか zip ファイルを渡すときは、その中の `main.glsl` か `main.frag`）の先頭のコメントで、バッファーと Common のファイルを宣言し、`@iChannel` にバッファーの名前を書いて読む。例は `examples/ink/`（`main.glsl` が Image のファイル）。
+Shadertoy の Buffer A〜D と Common のタブを、それぞれ別のファイルに書く。Image のファイル（kagegami に渡すファイル。ディレクトリか zip ファイルを渡すときは、その中の `main.glsl` か `main.frag`）の先頭のコメントで、バッファーと Common のファイルを宣言し、`@iChannel` にバッファーの名前を書いて読む。例は `examples/reaction/`（`main.glsl` が Image のファイル）。
 
 ```glsl
 // main.glsl（Image）
@@ -112,7 +112,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## キューブマップ
 
-画像の指定に `type=cubemap` を付けると、正距円筒図法（縦横比 2:1 のパノラマ）の画像からキューブマップを作り、`samplerCube` で読める。360° 写真などのパノラマを、PNG か JPEG でそのまま使える（#68）。例は `examples/aero.glsl`。
+画像の指定に `type=cubemap` を付けると、正距円筒図法（縦横比 2:1 のパノラマ）の画像からキューブマップを作り、`samplerCube` で読める。360° 写真などのパノラマを、PNG か JPEG でそのまま使える（#68）。例は `examples/marbles.glsl`。
 
 ```glsl
 // @iChannel0 sky.jpg type=cubemap
@@ -134,7 +134,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## Cubemap A
 
-Shadertoy の Cubemap A のタブ（キューブマップに描くパス）を、別のファイルに書く。Image のファイルの先頭のコメントで `@cubemapA` と宣言し、`@iChannel` に `cubemapA` と書くと `samplerCube` で読める（#72）。例は `examples/sky/`（`main.glsl` が Image のファイル）。
+Shadertoy の Cubemap A のタブ（キューブマップに描くパス）を、別のファイルに書く。Image のファイルの先頭のコメントで `@cubemapA` と宣言し、`@iChannel` に `cubemapA` と書くと `samplerCube` で読める（#72）。例は `examples/planet/`（`main.glsl` が Image のファイル）。
 
 ```glsl
 // main.glsl（Image）
@@ -173,7 +173,7 @@ void mainCubemap(out vec4 fragColor, in vec2 fragCoord, in vec3 rayOri, in vec3 
 
 ## 3D ノイズ
 
-`@iChannel0`〜`@iChannel3` に `noise3d-grey` か `noise3d-rgba` と書くと、kagegami が作る 32×32×32 のノイズを `sampler3D` で読める。Shadertoy の組み込みの 3D ノイズ（グレーと RGBA の 2 種類）の代わりに使う。例は `examples/fog.glsl`。
+`@iChannel0`〜`@iChannel3` に `noise3d-grey` か `noise3d-rgba` と書くと、kagegami が作る 32×32×32 のノイズを `sampler3D` で読める。Shadertoy の組み込みの 3D ノイズ（グレーと RGBA の 2 種類）の代わりに使う。例は `examples/clouds.glsl`。
 
 ```glsl
 // @iChannel0 noise3d-grey
@@ -198,7 +198,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## キーボード
 
-`@iChannel0 keyboard` のように、チャンネルに `keyboard` と書くと、Shadertoy のキーボードと同じテクスチャーを読める。例は `examples/keyboard.glsl`。
+`@iChannel0 keyboard` のように、チャンネルに `keyboard` と書くと、Shadertoy のキーボードと同じテクスチャーを読める。例は `examples/keylight.glsl`。
 
 ```glsl
 // @iChannel0 keyboard
@@ -224,7 +224,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## 音
 
-`@iChannel0 audio` のように、チャンネルに `audio` と書くと、PC で鳴っている音（既定の出力のモニター）のスペクトルと波形を、Shadertoy の音声の入力と同じ形のテクスチャーで読める。例は `examples/audio.glsl`。
+`@iChannel0 audio` のように、チャンネルに `audio` と書くと、PC で鳴っている音（既定の出力のモニター）のスペクトルと波形を、Shadertoy の音声の入力と同じ形のテクスチャーで読める。例は `examples/spectrum.glsl`。
 
 ```glsl
 // @iChannel0 audio

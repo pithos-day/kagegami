@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn truncated_jpeg_is_an_error() {
-        let full = std::fs::read("examples/images/plasma.jpg").unwrap();
+        let full = std::fs::read("examples/images/topo.jpg").unwrap();
         decode(&full, 2048).unwrap();
         let e = decode(&full[..full.len() / 2], 2048).unwrap_err();
         assert!(e.starts_with("JPEG:"), "{e}");
@@ -469,10 +469,10 @@ mod tests {
                 big.display()
             )
         );
-        // JPEG も同じ（512×512 は 1 MiB）。
-        let e = load(&source, Path::new("examples/images/plasma.jpg"), 16384).unwrap_err();
+        // JPEG も同じ（1920×1080 は約 7.9 MiB で、切り上げて 1032 MiB）。
+        let e = load(&source, Path::new("examples/images/topo.jpg"), 16384).unwrap_err();
         assert!(
-            e.contains("the wallpaper's images are 1025 MiB when decoded (max 1024 MiB)"),
+            e.contains("the wallpaper's images are 1032 MiB when decoded (max 1024 MiB)"),
             "{e}"
         );
     }
