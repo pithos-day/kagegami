@@ -1,5 +1,6 @@
--- 夜の街に花火が上がる壁紙。クリックした場所へ花火を打ち上げ、ドラッグすると火花が出る。
--- -- @keep で前のフレームの絵を残し、毎フレーム半透明の矩形で少しずつ消して光の尾を作る。
+-- 夜の街に花火が上がる壁紙。押した場所へ花火を打ち上げる。押したままドラッグして離すと、
+-- ドラッグした長さに応じて大きな花火になる（押した位置は mouse.press_x・press_y で読む）。
+-- 下の @keep で前のフレームの絵を残し、毎フレーム半透明の矩形で少しずつ消して光の尾を作る。
 -- 光は blend("add") で重ねる。
 -- @keep
 
@@ -15,14 +16,14 @@ local rockets, sparks, buildings = {}, {}, {}
 local next_launch = 0.3
 local t = 0
 
-local function launch(tx, ty)
+local function launch(tx, ty, size)
   local c = PALETTE[random(#PALETTE)]
   local x = screen.w * (0.2 + 0.6 * random())
-  rockets[#rockets + 1] = { x = x, y = screen.h, tx = tx, ty = ty, c = c, life = 0 }
+  rockets[#rockets + 1] = { x = x, y = screen.h, tx = tx, ty = ty, c = c, life = 0, size = size or 1 }
 end
 
 local function explode(r)
-  local speed = 180 + random() * 160
+  local speed = (180 + random() * 160) * r.size
   for i = 1, SPARKS do
     local a = i / SPARKS * 2 * pi + random() * 0.1
     local v = speed * (0.6 + 0.4 * random())
@@ -43,8 +44,12 @@ function load()
   end
 end
 
+-- 押した位置へ打ち上げる。押してから離すまでに動かした距離で大きくする。
 function mousereleased(x, y, button)
-  if button == "left" then launch(x, y) end
+  if button == "left" then
+    local d = math.sqrt((x - mouse.press_x) ^ 2 + (y - mouse.press_y) ^ 2)
+    launch(mouse.press_x, mouse.press_y, 1 + math.min(d / 300, 1.5))
+  end
 end
 
 function update(dt)
@@ -117,12 +122,17 @@ function draw()
     color(1, 1, 1, a * a * 0.35)
     circle(s.x, s.y, 1.2)
   end
-  -- ドラッグしている間、カーソルから火花を散らす。
+  -- ドラッグしている間、押した位置に花火の大きさの輪を出し、カーソルから火花を散らす。
   if mouse.dragging then
+    local px, py = mouse.press_x, mouse.press_y
+    local d = math.sqrt((mouse.x - px) ^ 2 + (mouse.y - py) ^ 2)
+    color(1, 0.85, 0.5, 0.25)
+    line(px, py, mouse.x, mouse.y, 1)
+    arc(px, py, 60 * (1 + math.min(d / 300, 1.5)), 0, 2 * pi, 1.5)
     for i = 1, 6 do
-      local a, d = random() * 2 * pi, random() * 14
+      local a, r = random() * 2 * pi, random() * 14
       color(1, 0.85, 0.5, 0.5)
-      circle(mouse.x + cos(a) * d, mouse.y + sin(a) * d, 1.5)
+      circle(mouse.x + cos(a) * r, mouse.y + sin(a) * r, 1.5)
     end
   end
   blend("alpha")

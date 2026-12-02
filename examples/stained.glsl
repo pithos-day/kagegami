@@ -1,5 +1,5 @@
 // 画像（iChannel0）を、ゆっくり動くステンドグラス越しに見る壁紙。ガラスの欠片ごとに
-// 画像が少しずれて映り、色が付く。カーソルの近くの欠片は透明になる。
+// 画像が少しずれて映り、色が付く。ドラッグした位置の近くの欠片は透明になる。
 // images/topo.jpg は等高線の画像（numpy で作ったもの）。好きな画像に差し替えてよい。
 // @iChannel0 images/topo.jpg wrap=clamp
 
@@ -53,7 +53,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         }
     }
 
-    // カーソルの近くの欠片ほど透明に（一度も押していなければ iMouse は 0）。
+    // ドラッグした位置（iMouse.xy）の近くの欠片ほど透明に（一度も押していなければ iMouse は 0）。
     vec2 cfrag = center / scale * iResolution.y;
     float clear = iMouse.xy == vec2(0.0) ? 0.0 : smoothstep(0.3, 0.0, length(cfrag - iMouse.xy) / iResolution.y);
 

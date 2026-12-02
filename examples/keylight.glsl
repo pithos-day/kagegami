@@ -19,8 +19,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float aspect = iResolution.x / iResolution.y;
 
     // 点いている柱の数
-    float any = 0.0;
-    for (int i = 0; i < KEYS; i++) any += key(65 + i, 2);
+    float lit = 0.0;
+    for (int i = 0; i < KEYS; i++) lit += key(65 + i, 2);
 
     vec3 col = mix(vec3(0.02, 0.02, 0.05), vec3(0.05, 0.03, 0.1), uv.y);
     // 床の反射の境目
@@ -34,7 +34,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float on = key(65 + i, 2);
         float held = key(65 + i, 0);
         // 何も点いていないときは、時間とともに順に呼吸するように光る。
-        float idle = any == 0.0 ? 0.25 + 0.2 * sin(iTime * 1.3 - f * 9.0) : 0.04;
+        float idle = lit == 0.0 ? 0.25 + 0.2 * sin(iTime * 1.3 - f * 9.0) : 0.04;
         float power = max(on, idle) + held * 1.5;
         float dx = (uv.x - x) * aspect;
         float beam = exp(-abs(dx) * 220.0) + 0.25 * exp(-abs(dx) * 30.0);
