@@ -946,6 +946,39 @@ mod tests {
     }
 
     #[test]
+    fn block_comments_closed_on_a_later_line() {
+        // 閉じた行の後ろにコードがあれば、そこで先頭のコメントは終わる。
+        let e = glsl("/*\n x\n*/ float a;\n// @iChannel0 a.png\n").unwrap_err();
+        assert!(
+            e.starts_with("4: @iChannel0 must be in the comments at the top"),
+            "{e}"
+        );
+        let e = lua("--[[\n x\n]] local a = 1\n-- @image bg a.png\n").unwrap_err();
+        assert!(e.starts_with("4: @image must be"), "{e}");
+        // 閉じた行の後ろが行コメントだけなら、その行は指定として読まず、エラーにもしない。
+        assert!(
+            glsl("/*\n x\n*/ // @iChannel0 a.png\nvoid f() {}\n")
+                .unwrap()
+                .is_empty()
+        );
+        // 閉じないまま終わるブロックコメントの中は、指定として読まない。
+        assert!(glsl("/*\n// @iChannel0 a.png\n").unwrap().is_empty());
+        assert!(lua("--[[\n-- @image bg a.png\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_comments_after_the_header_are_not_skipped() {
+        // 先頭のコメントより後ろでは、ブロックコメントの中の指定もエラーにする。
+        let e = glsl("void f() {}\n/*\n// @iChannel0 a.png\n*/\n").unwrap_err();
+        assert!(
+            e.starts_with("3: @iChannel0 must be in the comments at the top"),
+            "{e}"
+        );
+        let e = lua("local a = 1\n--[[\n-- @image bg a.png\n]]\n").unwrap_err();
+        assert!(e.starts_with("3: @image must be"), "{e}");
+    }
+
+    #[test]
     fn other_at_names_are_plain_comments() {
         assert!(glsl("// @author me\n// @license MIT\n").unwrap().is_empty());
         assert!(lua("-- @author me\n").unwrap().is_empty());
