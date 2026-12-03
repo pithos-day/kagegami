@@ -83,7 +83,7 @@ impl From<LayerName> for Layer {
 
 /// 出力ごとのエラーを、出力の名前を付けて出す。
 fn report(output: &str, e: impl std::fmt::Display) {
-    elog!("kagegami: {output}: {e}");
+    elog!("moonshade: {output}: {e}");
 }
 
 /// 描画の準備ができていなければ作る。作れなければ続けられないので終了する。
@@ -93,7 +93,7 @@ fn ensure_renderer<'a>(renderer: &'a mut Option<Renderer>, egl: &EglContext) -> 
         match Renderer::new(egl) {
             Ok(r) => *renderer = Some(r),
             Err(e) => {
-                elog!("kagegami: {e}");
+                elog!("moonshade: {e}");
                 std::process::exit(1);
             }
         }
@@ -684,11 +684,11 @@ fn bench_frame(
     frame_failed
 }
 
-/// 描いたフレームを PPM に書き出す（デバッグ用）。`KAGEGAMI_DUMP_DIR` を指定したときだけ、
+/// 描いたフレームを PPM に書き出す（デバッグ用）。`MOONSHADE_DUMP_DIR` を指定したときだけ、
 /// 出力ごとに最初の 1 枚を書く。
 #[cfg(debug_assertions)]
 fn dump_frame(w: &Wallpaper, renderer: &Renderer) {
-    if let Ok(dir) = std::env::var("KAGEGAMI_DUMP_DIR") {
+    if let Ok(dir) = std::env::var("MOONSHADE_DUMP_DIR") {
         let path = format!("{dir}/{}.ppm", w.name);
         if !std::path::Path::new(&path).exists() {
             let _ = renderer.dump_ppm(w.buffer_size.0, w.buffer_size.1, &path);
@@ -982,7 +982,7 @@ impl App {
             qh,
             surface,
             self.args.layer.into(),
-            Some("kagegami"),
+            Some("moonshade"),
             Some(&output),
         );
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -1008,7 +1008,7 @@ impl App {
             layer.wl_surface().set_buffer_scale(output_scale);
         }
         layer.commit();
-        elog!("kagegami: attached to output {name}");
+        elog!("moonshade: attached to output {name}");
         self.wallpapers.push(Wallpaper {
             output,
             name,
@@ -1062,7 +1062,7 @@ impl App {
             if !float_linear && files.filters_buffers() && !self.float_linear_warned {
                 self.float_linear_warned = true;
                 elog!(
-                    "kagegami: warning: GL_OES_texture_float_linear is not available; \
+                    "moonshade: warning: GL_OES_texture_float_linear is not available; \
                      buffers are read with filter=nearest"
                 );
             }
@@ -1144,7 +1144,7 @@ impl App {
                 if t.is_none() && !self.timer_warned {
                     self.timer_warned = true;
                     elog!(
-                        "kagegami: warning: GL_EXT_disjoint_timer_query is not available; \
+                        "moonshade: warning: GL_EXT_disjoint_timer_query is not available; \
                          shaders that take too long on the GPU will not be stopped"
                     );
                 }
@@ -1236,7 +1236,7 @@ impl App {
 
     /// 壁紙のファイルを読み直す。読み込めた出力だけ新しい壁紙に切り替える。
     pub fn reload(&mut self) {
-        elog!("kagegami: reloading {}", self.args.script.display());
+        elog!("moonshade: reloading {}", self.args.script.display());
         self.source.reload();
         self.channels.stale = true;
         self.lua_images.stale = true;
@@ -1309,7 +1309,7 @@ impl App {
             if !self.keyboard_warned {
                 self.keyboard_warned = true;
                 elog!(
-                    "kagegami: warning: the compositor does not support keyboard_interactivity \
+                    "moonshade: warning: the compositor does not support keyboard_interactivity \
                      on_demand (wlr-layer-shell v4); keyboard input is not available"
                 );
             }
@@ -1341,7 +1341,7 @@ impl App {
         };
         match self.seat_state.get_keyboard(qh, seat, None) {
             Ok(k) => self.keyboard = Some(k),
-            Err(e) => elog!("kagegami: keyboard: {e}"),
+            Err(e) => elog!("moonshade: keyboard: {e}"),
         }
     }
 
@@ -1567,7 +1567,7 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         if let Some(i) = self.wallpapers.iter().position(|w| w.output == output) {
-            elog!("kagegami: output {} removed", self.wallpapers[i].name);
+            elog!("moonshade: output {} removed", self.wallpapers[i].name);
             self.remove_wallpaper(i);
         }
     }
@@ -1732,7 +1732,7 @@ impl SeatHandler for App {
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seat_state.get_pointer(qh, &seat) {
                 Ok(p) => self.pointer = Some(p),
-                Err(e) => elog!("kagegami: pointer: {e}"),
+                Err(e) => elog!("moonshade: pointer: {e}"),
             }
         }
         if capability == Capability::Keyboard && self.keyboard_seat.is_none() {
@@ -2070,7 +2070,7 @@ void mainImage(out vec4 c, in vec2 p) {
     }
 
     fn write_files(name: &str, image: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("kagegami-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonshade-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.glsl"), image).unwrap();
@@ -2200,7 +2200,7 @@ void mainImage(out vec4 c, in vec2 p) {
             return;
         };
         let gl = &gl;
-        let dir = std::env::temp_dir().join(format!("kagegami-audio-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonshade-audio-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.glsl"), IMAGE).unwrap();

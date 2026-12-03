@@ -30,7 +30,7 @@ pub enum Kind {
 }
 
 /// prelude が図形の頂点を書く場所（`buf`）と、そこに書いた頂点の数（`n`）。prelude.lua の
-/// `kagegami_shapes` と同じ形。Script が Box で持ち、場所は動かない。prelude は ffi で `n` を読み書きし、
+/// `moonshade_shapes` と同じ形。Script が Box で持ち、場所は動かない。prelude は ffi で `n` を読み書きし、
 /// `buf[n]` に書く。`buf` は `DrawList::restart_shapes` だけが書き換える（#118）。
 #[repr(C)]
 struct ShapeCursor {
@@ -77,7 +77,7 @@ impl Default for ShrinkPolicy {
 
 #[cfg(feature = "gpu-bench")]
 impl ShrinkPolicy {
-    /// 計測用（#138）: `KAGEGAMI_SHRINK_MIN_SHAPES`（下限、図形の数）と `KAGEGAMI_SHRINK_RATIO`（倍率）で
+    /// 計測用（#138）: `MOONSHADE_SHRINK_MIN_SHAPES`（下限、図形の数）と `MOONSHADE_SHRINK_RATIO`（倍率）で
     /// 値を変える。
     fn with_env(mut self) -> Self {
         let var = |name| {
@@ -85,10 +85,10 @@ impl ShrinkPolicy {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
         };
-        if let Some(n) = var("KAGEGAMI_SHRINK_MIN_SHAPES") {
+        if let Some(n) = var("MOONSHADE_SHRINK_MIN_SHAPES") {
             self.min_capacity = n * 4;
         }
-        if let Some(r) = var("KAGEGAMI_SHRINK_RATIO") {
+        if let Some(r) = var("MOONSHADE_SHRINK_RATIO") {
             self.ratio = r.max(1);
         }
         self
@@ -393,7 +393,7 @@ pub fn spawn_watchdog(limit: Duration) {
             let since = BUSY_SINCE.load(Ordering::Relaxed);
             if since != 0 && now_ms().saturating_sub(since) > limit.as_millis() as u64 {
                 crate::stderr::elog!(
-                    "kagegami: wallpaper script did not return for {}s, exiting",
+                    "moonshade: wallpaper script did not return for {}s, exiting",
                     limit.as_secs()
                 );
                 // メインスレッドは Lua の中で止まっているので、後始末をせずに終了する。
@@ -423,7 +423,7 @@ pub struct Script {
 /// 壁紙スクリプトに見せないグローバル。ファイル読み込みや別環境への抜け道になるもの。
 /// テスト用（#142）: `jit` の表を残す registry の名前。
 #[cfg(test)]
-const TEST_JIT: &str = "kagegami_test_jit";
+const TEST_JIT: &str = "moonshade_test_jit";
 
 /// テスト用（#142）: JIT を止め（`jit.off`）、コンパイルしたコードを捨てる（`jit.flush`）。JIT で
 /// コンパイルされた部分では命令ごとの hook が呼ばれないので、hook で数える命令の数が、どこがコンパイル
@@ -613,7 +613,7 @@ fn install_prelude(
     let math: Table = g.get("math")?;
     let (api, host): (Table, Table) = lua
         .load(include_str!("prelude.lua"))
-        .set_name("=kagegami")
+        .set_name("=moonshade")
         .set_environment(lua.create_table()?)
         .call((
             ffi,
@@ -673,7 +673,7 @@ fn check_jit(lua: &Lua) -> mlua::Result<bool> {
     let jit: Table = lua.globals().get("jit")?;
     let jit_enabled: bool = jit.get::<Function>("status")?.call(())?;
     if !jit_enabled {
-        crate::stderr::elog!("kagegami: warning: LuaJIT JIT compiler is disabled");
+        crate::stderr::elog!("moonshade: warning: LuaJIT JIT compiler is disabled");
     }
     Ok(jit_enabled)
 }

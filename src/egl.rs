@@ -41,14 +41,14 @@ impl EglContext {
             .choose_first_config(display, &attrs)
             .map_err(|e| format!("eglChooseConfig: {e}"))?
             .ok_or(
-                "no EGL config supports OpenGL ES 3 (kagegami requires OpenGL ES 3.0 or later)",
+                "no EGL config supports OpenGL ES 3 (moonshade requires OpenGL ES 3.0 or later)",
             )?;
         let ctx_attrs = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
         let context = egl
             .create_context(display, config, None, &ctx_attrs)
             .map_err(|e| {
                 format!(
-                    "eglCreateContext (OpenGL ES 3): {e} (kagegami requires OpenGL ES 3.0 or later)"
+                    "eglCreateContext (OpenGL ES 3): {e} (moonshade requires OpenGL ES 3.0 or later)"
                 )
             })?;
         Ok(Self {

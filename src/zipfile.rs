@@ -291,7 +291,7 @@ mod tests {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let p =
-            std::env::temp_dir().join(format!("kagegami-zipfile-{}-{n}.zip", std::process::id()));
+            std::env::temp_dir().join(format!("moonshade-zipfile-{}-{n}.zip", std::process::id()));
         std::fs::write(&p, data).unwrap();
         let tmp = Tmp(p);
         Archive::open(&tmp.0).map(|a| (a, tmp))

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 pub const SIZE: u32 = 32;
 const VOXELS: usize = (SIZE * SIZE * SIZE) as usize;
 
-/// 乱数の種（"kagegami" の ASCII）。
+/// 乱数の種（旧名 "kagegami" の ASCII。ノイズの中身を変えないため、改名しても変えない）。
 const SEED: u64 = 0x6b61_6765_6761_6d69;
 
 /// どちらのノイズか。

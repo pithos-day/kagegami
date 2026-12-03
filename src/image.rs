@@ -481,10 +481,10 @@ mod tests {
     fn missing_file_names_the_path() {
         let e = load(
             &crate::source::Source::disk(),
-            Path::new("/nonexistent/kagegami.png"),
+            Path::new("/nonexistent/moonshade.png"),
             16,
         )
         .unwrap_err();
-        assert!(e.starts_with("/nonexistent/kagegami.png:"), "{e}");
+        assert!(e.starts_with("/nonexistent/moonshade.png:"), "{e}");
     }
 }
