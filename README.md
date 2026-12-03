@@ -34,7 +34,7 @@ moonshade [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ov
 - `-m`, `--memory`: Lua のヒープと、デコードした画像の画素の、それぞれの上限（MiB の整数、既定 1024）。`0` で上限なし。詳しくは [docs/usage.md](docs/usage.md#メモリーの上限)
 - `-p`, `--perf`: 壁紙の負荷を標準エラー出力に 1 秒ごとに出す
 - `-h`, `--help`: 使い方を出して終了する
-- `-v`, `--version`: 版（`moonshade 0.2.0` など）を出して終了する
+- `-v`, `--version`: 名前と版を 1 行で出して終了する
 - 壁紙のファイルを保存すると、自動で読み直す。壁紙が使う画像（Lua の `@image`、GLSL の `@iChannel`）や、GLSL のバッファー・Common のファイル（`@bufferA`〜`@bufferD`・`@common`）を保存したときも読み直す
 
 例:
