@@ -75,7 +75,7 @@ mod tests {
     /// テストごとに別のファイルを使う。
     fn temp_file(name: &str, content: &str) -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("kagegami-watcher-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("moonshade-watcher-{}-{name}", std::process::id()));
         std::fs::write(&path, content).unwrap();
         path
     }
@@ -123,7 +123,7 @@ mod tests {
         let script = temp_file("multi-script", "a");
         let image = temp_file("multi-image", "1");
         let missing = std::env::temp_dir().join(format!(
-            "kagegami-watcher-{}-multi-missing",
+            "moonshade-watcher-{}-multi-missing",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&missing);

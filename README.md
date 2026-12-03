@@ -1,4 +1,4 @@
-# kagegami
+# moonshade
 
 Lua で書けるライブ壁紙。Wayland（wlr-layer-shell）の背景レイヤーに描画する。
 
@@ -15,13 +15,13 @@ Shadertoy 形式の GLSL も、そのまま壁紙にできる。
 
 ```sh
 cargo build --release
-cp target/release/kagegami ~/.local/bin/
+cp target/release/moonshade ~/.local/bin/
 ```
 
 ## 使い方
 
 ```sh
-kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
+moonshade [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>
 ```
 
 - 拡張子が `.glsl` か `.frag` のファイルは GLSL の壁紙、それ以外は Lua の壁紙として読む
@@ -34,24 +34,24 @@ kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ove
 - `-m`, `--memory`: Lua のヒープと、デコードした画像の画素の、それぞれの上限（MiB の整数、既定 1024）。`0` で上限なし。詳しくは [docs/usage.md](docs/usage.md#メモリーの上限)
 - `-p`, `--perf`: 壁紙の負荷を標準エラー出力に 1 秒ごとに出す
 - `-h`, `--help`: 使い方を出して終了する
-- `-v`, `--version`: 版（`kagegami 0.1.0` など）を出して終了する
+- `-v`, `--version`: 版（`moonshade 0.1.0` など）を出して終了する
 - 壁紙のファイルを保存すると、自動で読み直す。壁紙が使う画像（Lua の `@image`、GLSL の `@iChannel`）や、GLSL のバッファー・Common のファイル（`@bufferA`〜`@bufferD`・`@common`）を保存したときも読み直す
 
 例:
 
 ```sh
-kagegami examples/geometry.lua          # 全出力に描画する
-kagegami -o DP-1 examples/geometry.lua  # DP-1 だけに描画する
-kagegami examples/aurora.glsl           # GLSL の壁紙
-kagegami examples/reaction              # バッファーを使う GLSL の壁紙（ディレクトリ）
-kagegami reaction.zip                   # 同じものを zip にしたもの
+moonshade examples/geometry.lua          # 全出力に描画する
+moonshade -o DP-1 examples/geometry.lua  # DP-1 だけに描画する
+moonshade examples/aurora.glsl           # GLSL の壁紙
+moonshade examples/reaction              # バッファーを使う GLSL の壁紙（ディレクトリ）
+moonshade reaction.zip                   # 同じものを zip にしたもの
 ```
 
 ## 開発
 
 ```sh
 cargo test
-# GPU 時間の計測（KAGEGAMI_BENCH_GLSL に Shadertoy 形式の GLSL を渡すと比較できる）
+# GPU 時間の計測（MOONSHADE_BENCH_GLSL に Shadertoy 形式の GLSL を渡すと比較できる）
 cargo run --release --features gpu-bench -- --fps 1000 -o DP-1 examples/geometry.lua
 ```
 

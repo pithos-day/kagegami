@@ -192,27 +192,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kagegami"
-version = "0.2.0"
-dependencies = [
- "crc32fast",
- "glow",
- "khronos-egl",
- "libc",
- "miniz_oxide 0.8.9",
- "mlua",
- "png",
- "smithay-client-toolkit",
- "wayland-backend",
- "wayland-client",
- "wayland-egl",
- "wayland-protocols",
- "xkbcommon",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -340,6 +319,27 @@ dependencies = [
  "lua-src",
  "luajit-src",
  "pkg-config",
+]
+
+[[package]]
+name = "moonshade"
+version = "0.2.0"
+dependencies = [
+ "crc32fast",
+ "glow",
+ "khronos-egl",
+ "libc",
+ "miniz_oxide 0.8.9",
+ "mlua",
+ "png",
+ "smithay-client-toolkit",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-egl",
+ "wayland-protocols",
+ "xkbcommon",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

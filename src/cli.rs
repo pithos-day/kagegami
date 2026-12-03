@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
+pub const USAGE: &str = "usage: moonshade [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|overlay] [-m MIB] [-p] <wallpaper.lua|wallpaper.glsl|directory|wallpaper.zip>";
 
 /// `--scale` で受け付ける範囲。
 pub const SCALE_MIN: f64 = 0.25;
@@ -55,7 +55,7 @@ pub enum ParseResult {
 }
 
 /// `--version` で出す文字列。版は `Cargo.toml` の `version` から取る。
-pub const VERSION: &str = concat!("kagegami ", env!("CARGO_PKG_VERSION"));
+pub const VERSION: &str = concat!("moonshade ", env!("CARGO_PKG_VERSION"));
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseResult, String> {
     let mut fps = 60.0;
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(p(&["--version"]), Ok(ParseResult::Version));
         assert_eq!(p(&["a.lua", "--version"]), Ok(ParseResult::Version));
         assert!(p(&["-V", "a.lua"]).is_err());
-        assert_eq!(VERSION, format!("kagegami {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(VERSION, format!("moonshade {}", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

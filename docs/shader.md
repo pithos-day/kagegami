@@ -69,7 +69,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 ## バッファーと Common
 
-Shadertoy の Buffer A〜D と Common のタブを、それぞれ別のファイルに書く。Image のファイル（kagegami に渡すファイル。ディレクトリか zip ファイルを渡すときは、その中の `main.glsl` か `main.frag`）の先頭のコメントで、バッファーと Common のファイルを宣言し、`@iChannel` にバッファーの名前を書いて読む。例は `examples/reaction/`（`main.glsl` が Image のファイル）。
+Shadertoy の Buffer A〜D と Common のタブを、それぞれ別のファイルに書く。Image のファイル（moonshade に渡すファイル。ディレクトリか zip ファイルを渡すときは、その中の `main.glsl` か `main.frag`）の先頭のコメントで、バッファーと Common のファイルを宣言し、`@iChannel` にバッファーの名前を書いて読む。例は `examples/reaction/`（`main.glsl` が Image のファイル）。
 
 ```glsl
 // main.glsl（Image）
@@ -173,7 +173,7 @@ void mainCubemap(out vec4 fragColor, in vec2 fragCoord, in vec3 rayOri, in vec3 
 
 ## 3D ノイズ
 
-`@iChannel0`〜`@iChannel3` に `noise3d-grey` か `noise3d-rgba` と書くと、kagegami が作る 32×32×32 のノイズを `sampler3D` で読める。Shadertoy の組み込みの 3D ノイズ（グレーと RGBA の 2 種類）の代わりに使う。例は `examples/clouds.glsl`。
+`@iChannel0`〜`@iChannel3` に `noise3d-grey` か `noise3d-rgba` と書くと、moonshade が作る 32×32×32 のノイズを `sampler3D` で読める。Shadertoy の組み込みの 3D ノイズ（グレーと RGBA の 2 種類）の代わりに使う。例は `examples/clouds.glsl`。
 
 ```glsl
 // @iChannel0 noise3d-grey
@@ -248,10 +248,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 音は、`audio` を指定した壁紙を読み込んだときだけ取り込む。音を使わない壁紙では取り込まない。
 
-- 取り込みには PulseAudio のライブラリー `libpulse-simple.so.0` を、実行するときに読み込んで使う。PulseAudio と PipeWire（pipewire-pulse）のどちらでも動く。kagegami のビルドとリンクには要らない
-- 取り込んでいる間は、ミキサー（`pactl list source-outputs` など）に、アプリ名 `kagegami` の録音として出る
+- 取り込みには PulseAudio のライブラリー `libpulse-simple.so.0` を、実行するときに読み込んで使う。PulseAudio と PipeWire（pipewire-pulse）のどちらでも動く。moonshade のビルドとリンクには要らない
+- 取り込んでいる間は、ミキサー（`pactl list source-outputs` など）に、アプリ名 `moonshade` の録音として出る
 - 選べる入力は、既定の出力のモニター（`@DEFAULT_MONITOR@`）だけ。マイクは選べない
-- ライブラリーがない・サーバーにつなげない・取り込みの途中で接続が切れたときは、警告を 1 回出して無音（スペクトルは 0、波形は 0.5）にし、壁紙は止めない。ライブラリーがないときはそのまま無音で続ける。サーバーにつなげない・接続が切れたときは 3 秒おきにつなぎ直し、つながったら `kagegami: audio: connected again` と出す
+- ライブラリーがない・サーバーにつなげない・取り込みの途中で接続が切れたときは、警告を 1 回出して無音（スペクトルは 0、波形は 0.5）にし、壁紙は止めない。ライブラリーがないときはそのまま無音で続ける。サーバーにつなげない・接続が切れたときは 3 秒おきにつなぎ直し、つながったら `moonshade: audio: connected again` と出す
 - 取り込みは別のスレッドで行い、描くときは最新のサンプルを読むだけにする。同じ時刻に描く出力は、同じ値を読む
 
 ## iMouse

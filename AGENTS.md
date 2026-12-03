@@ -29,9 +29,9 @@
 - 誤りが見つかったら、`誤りの修正` ラベルで「誤っていた内容 → 根拠 → 修正 → 修正前後の検証」を残す
 - コミットは Conventional Commits。Issue・PR・ドキュメントは日本語で書く
 - `CHANGELOG.md` は版を変えるときにまとめて書く。PR では変えない（#134）
-- 作業は Issue ごとに git worktree を作って行う。worktree は ghq root の外の `~/worktrees/github.com/pithos-day/kagegami/<topic>` に作り、新しいブランチは `git fetch origin` の後に `origin/main` から切る（`git worktree add ~/worktrees/github.com/pithos-day/kagegami/<topic> -b <branch> origin/main`）。メインのチェックアウトでブランチを切り替えない。マージした後は `git worktree remove` で消す（#66、#76）
+- 作業は Issue ごとに git worktree を作って行う。worktree は ghq root の外の `~/worktrees/github.com/pithos-day/moonshade/<topic>` に作り、新しいブランチは `git fetch origin` の後に `origin/main` から切る（`git worktree add ~/worktrees/github.com/pithos-day/moonshade/<topic> -b <branch> origin/main`）。メインのチェックアウトでブランチを切り替えない。マージした後は `git worktree remove` で消す（#66、#76）
 
-## kagegami
+## moonshade
 
 Rust（edition 2024）+ LuaJIT（mlua）の Wayland ライブ壁紙。wlr-layer-shell の背景レイヤーに EGL / GLES3 で描画する。
 

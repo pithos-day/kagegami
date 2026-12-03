@@ -1,7 +1,7 @@
 //! 開発用: 1 フレームあたりの GPU 時間を測る（`--features gpu-bench`）。
 //!
-//! - `KAGEGAMI_BENCH_FRAMES`: 計測するフレーム数（既定 300、最初の 30 フレームは捨てる）
-//! - `KAGEGAMI_BENCH_GLSL`: 指定すると Lua ではなく Shadertoy 形式のシェーダーを全画面に描く
+//! - `MOONSHADE_BENCH_FRAMES`: 計測するフレーム数（既定 300、最初の 30 フレームは捨てる）
+//! - `MOONSHADE_BENCH_GLSL`: 指定すると Lua ではなく Shadertoy 形式のシェーダーを全画面に描く
 //!   （shaderbg と同じ描き方との比較用）
 //!
 //! glFinish で GPU の完了を待ってから時間を測るので、CPU 側の準備時間も含む。
@@ -28,11 +28,11 @@ struct Glsl {
 
 impl Bench {
     pub fn from_env() -> Option<Self> {
-        let target = std::env::var("KAGEGAMI_BENCH_FRAMES")
+        let target = std::env::var("MOONSHADE_BENCH_FRAMES")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(300);
-        let glsl_src = std::env::var("KAGEGAMI_BENCH_GLSL")
+        let glsl_src = std::env::var("MOONSHADE_BENCH_GLSL")
             .ok()
             .map(|p| std::fs::read_to_string(p).expect("read glsl"));
         Some(Self {

@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn missing_library_is_an_error() {
-        let e = Library::open("libkagegami-missing.so.0").err().unwrap();
-        assert!(e.contains("libkagegami-missing.so.0"), "{e}");
+        let e = Library::open("libmoonshade-missing.so.0").err().unwrap();
+        assert!(e.contains("libmoonshade-missing.so.0"), "{e}");
     }
 
     #[test]

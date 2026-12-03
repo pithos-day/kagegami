@@ -185,7 +185,7 @@ void main() {
 /// `texture(samplerCube, 方向)` はこの画素を読む。Cubemap A の `rayDir`（#72）にも使う。
 macro_rules! cube_face_dir {
     () => {
-        "vec3 kagegami_face_dir(int face, vec2 st) {
+        "vec3 moonshade_face_dir(int face, vec2 st) {
     float sc = st.x;
     float tc = st.y;
     if (face == 0) return vec3(1.0, -tc, -sc);
@@ -209,20 +209,20 @@ const CUBE_FRAG: &str = concat!(
     "#version 300 es
 precision highp float;
 precision highp sampler2D;
-uniform sampler2D kagegami_equirect;
-uniform int kagegami_face;
-uniform float kagegami_size;
-out vec4 kagegami_FragColor;
+uniform sampler2D moonshade_equirect;
+uniform int moonshade_face;
+uniform float moonshade_size;
+out vec4 moonshade_FragColor;
 const float PI = 3.14159265358979;
 ",
     cube_face_dir!(),
     "void main() {
-    vec2 st = gl_FragCoord.xy / kagegami_size * 2.0 - 1.0;
-    vec3 d = normalize(kagegami_face_dir(kagegami_face, st));
+    vec2 st = gl_FragCoord.xy / moonshade_size * 2.0 - 1.0;
+    vec3 d = normalize(moonshade_face_dir(moonshade_face, st));
     float lon = atan(d.x, -d.z);
     float lat = asin(clamp(d.y, -1.0, 1.0));
     vec2 uv = vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
-    kagegami_FragColor = texture(kagegami_equirect, uv);
+    moonshade_FragColor = texture(moonshade_equirect, uv);
 }
 "
 );
@@ -357,15 +357,15 @@ pub fn upload_cubemap(
             gl.bind_vertex_array(Some(vao));
             gl.use_program(Some(program));
             gl.uniform_1_i32(
-                gl.get_uniform_location(program, "kagegami_equirect")
+                gl.get_uniform_location(program, "moonshade_equirect")
                     .as_ref(),
                 0,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(program, "kagegami_size").as_ref(),
+                gl.get_uniform_location(program, "moonshade_size").as_ref(),
                 face as f32,
             );
-            let face_loc = gl.get_uniform_location(program, "kagegami_face");
+            let face_loc = gl.get_uniform_location(program, "moonshade_face");
             gl.viewport(0, 0, face as i32, face as i32);
             gl.disable(glow::BLEND);
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
