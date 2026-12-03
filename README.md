@@ -1,6 +1,6 @@
 # kagegami
 
-Lua で書けるライブ壁紙。Wayland（wlr-layer-shell）の背景レイヤーに描画する。
+Lua / GLSL で書けるライブ壁紙。Wayland（wlr-layer-shell）の背景レイヤーに描画する。
 
 Lua の壁紙は、点や線などの図形を「1 フレームに一度だけ計算して、図形として GPU に送る」ので、
 全ピクセルで同じ計算を繰り返すシェーダー方式の壁紙より GPU の負荷が小さい。
@@ -34,7 +34,7 @@ kagegami [-h] [-v] [-o OUTPUT] [-f FPS] [-s SCALE] [-l background|bottom|top|ove
 - `-m`, `--memory`: Lua のヒープと、デコードした画像の画素の、それぞれの上限（MiB の整数、既定 1024）。`0` で上限なし。詳しくは [docs/usage.md](docs/usage.md#メモリーの上限)
 - `-p`, `--perf`: 壁紙の負荷を標準エラー出力に 1 秒ごとに出す
 - `-h`, `--help`: 使い方を出して終了する
-- `-v`, `--version`: 版（`kagegami 0.1.0` など）を出して終了する
+- `-v`, `--version`: 版（`kagegami 0.2.0` など）を出して終了する
 - 壁紙のファイルを保存すると、自動で読み直す。壁紙が使う画像（Lua の `@image`、GLSL の `@iChannel`）や、GLSL のバッファー・Common のファイル（`@bufferA`〜`@bufferD`・`@common`）を保存したときも読み直す
 
 例:
