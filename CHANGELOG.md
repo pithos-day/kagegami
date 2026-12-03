@@ -2,6 +2,16 @@
 
 版ごとの変更を記録する。版の付け方は [Semantic Versioning](https://semver.org/lang/ja/) に従う。1.0.0 より前は、マイナーバージョンを上げるときに互換性のない変更を含むことがある。
 
+## [0.3.0] - 2026-12-04
+
+### 変更
+
+- プロジェクト名を kagegami から moonshade に変えた。リポジトリは [pithos-day/moonshade](https://github.com/pithos-day/moonshade)。旧 URL は新 URL へリダイレクトされる（#158、#159）
+  - バイナリ名・`--version` と usage の表示・ログの接頭辞が `moonshade` になる
+  - layer-shell の namespace と、音声の取り込みのアプリ名が `moonshade` になる。コンポジターのルールやミキサーで名前を照合しているときは、書き換えが要る
+  - 環境変数を `MOONSHADE_BENCH_FRAMES`・`MOONSHADE_BENCH_GLSL`・`MOONSHADE_DUMP_DIR`・`MOONSHADE_SHRINK_MIN_SHAPES`・`MOONSHADE_SHRINK_RATIO` にした。旧名（`KAGEGAMI_`）は読まない
+  - 3D ノイズ（`noise3d-grey`・`noise3d-rgba`）の中身は変わらない
+
 ## [0.2.0] - 2026-12-02
 
 ### 追加
@@ -36,5 +46,6 @@
 - 出力の小数の倍率（`wp_fractional_scale_v1`）に合わせて描く
 - Lua の壁紙のサンドボックスと、暴走したスクリプトへの制限（読み込み 2 秒・毎フレーム 0.25 秒・1 フレーム 100 万図形、5 秒戻らなければ終了コード 3 で終了）。GLSL の壁紙は 1 フレームの GPU 時間が 0.25 秒を超えたら止める
 
-[0.2.0]: https://github.com/pithos-day/kagegami/releases/tag/v0.2.0
-[0.1.0]: https://github.com/pithos-day/kagegami/releases/tag/v0.1.0
+[0.3.0]: https://github.com/pithos-day/moonshade/releases/tag/v0.3.0
+[0.2.0]: https://github.com/pithos-day/moonshade/releases/tag/v0.2.0
+[0.1.0]: https://github.com/pithos-day/moonshade/releases/tag/v0.1.0
