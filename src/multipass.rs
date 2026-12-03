@@ -311,7 +311,7 @@ mod tests {
     impl Dir {
         fn new(name: &str) -> Self {
             let d = std::env::temp_dir()
-                .join(format!("kagegami-multipass-{name}-{}", std::process::id()));
+                .join(format!("moonshade-multipass-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             Self(d)

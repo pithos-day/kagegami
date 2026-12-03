@@ -292,7 +292,7 @@ pub fn lua_function(lua: &mlua::Lua, ffi: mlua::Table) -> mlua::Result<mlua::Fun
     let g = lua.globals();
     let ptr = |p: *const ()| mlua::LightUserData(p as *mut std::ffi::c_void);
     lua.load(include_str!("lua_noise.lua"))
-        .set_name("=kagegami")
+        .set_name("=moonshade")
         .set_environment(lua.create_table()?)
         .call((
             ffi,

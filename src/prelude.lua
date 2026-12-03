@@ -24,23 +24,23 @@ typedef struct {
   float sx, sy;
   float e, k, gx, gy;
   uint32_t c, c2;
-} kagegami_vertex;
+} moonshade_vertex;
 typedef struct {
-  kagegami_vertex *buf;
+  moonshade_vertex *buf;
   int32_t n;
-} kagegami_shapes;
-typedef union { uint8_t b[4]; uint32_t u; } kagegami_rgba;
+} moonshade_shapes;
+typedef union { uint8_t b[4]; uint32_t u; } moonshade_rgba;
 typedef struct {
   float px, py;
   float u, v;
   float lx, ly;
   float hx, hy;
   uint8_t r, g, b, a;
-} kagegami_image_vertex;
+} moonshade_image_vertex;
 ]]
 
-local shapes = ffi.cast("kagegami_shapes *", shapes_ptr)
-local ibuf = ffi.cast("kagegami_image_vertex *", image_ptr)
+local shapes = ffi.cast("moonshade_shapes *", shapes_ptr)
+local ibuf = ffi.cast("moonshade_image_vertex *", image_ptr)
 shapes_ptr, image_ptr = nil, nil
 
 -- 名前 → 番号（0 始まり）と、番号 + 1 → 幅・高さ。
@@ -73,7 +73,7 @@ local gxx, gxy, gyx, gyy = 0, 0, 0, 0
 local cr2, cg2, cb2, ca2 = 255, 255, 255, 255
 
 -- 図形の頂点には、色を 4 バイトまとめて 1 回で書く（render.rs の Vertex の color・color2）。
-local rgba = ffi.new("kagegami_rgba")
+local rgba = ffi.new("moonshade_rgba")
 local function pack(r, g, b, a)
   local p = rgba
   p.b[0], p.b[1], p.b[2], p.b[3] = r, g, b, a

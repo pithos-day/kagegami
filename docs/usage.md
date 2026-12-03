@@ -23,7 +23,7 @@ zip ファイルで渡したときは、次の違いがある。
 
 ## 出力の倍率
 
-kagegami は、出力のピクセルサイズ（論理サイズ × 出力の倍率）で描く。Lua の `screen.w`・`screen.h` とマウスの座標、GLSL の `iResolution`（`--scale` が 1 のとき）は、このサイズに基づく。
+moonshade は、出力のピクセルサイズ（論理サイズ × 出力の倍率）で描く。Lua の `screen.w`・`screen.h` とマウスの座標、GLSL の `iResolution`（`--scale` が 1 のとき）は、このサイズに基づく。
 
 - コンポジターが `wp_fractional_scale_v1` と `wp_viewporter` の両方に対応していれば、コンポジターが送る小数の倍率（1.5 など）で描く。たとえば 1920x1080 の出力を倍率 1.5 にすると、論理サイズは 1280x720 で、1920x1080 で描く
 - 割り切れないときは四捨五入する（0.5 は大きい方へ）。たとえば論理サイズの幅 1366 を倍率 1.25 にすると 1707.5 なので 1708 にする
@@ -43,8 +43,8 @@ GPU の負荷はおおよそピクセル数に比例するので、0.5 なら約
 - 倍率は起動 1 回につき 1 つで、描画するすべての出力に適用する。出力ごとに変えたいときは、`-o` で出力を指定して出力ごとに起動する
 
 ```sh
-kagegami -o DP-1 -s 0.5 examples/geometry.lua &
-kagegami -o HDMI-A-1 examples/geometry.lua &
+moonshade -o DP-1 -s 0.5 examples/geometry.lua &
+moonshade -o HDMI-A-1 examples/geometry.lua &
 ```
 
 ## メモリーの上限
@@ -52,8 +52,8 @@ kagegami -o HDMI-A-1 examples/geometry.lua &
 `-m`（`--memory`）で、壁紙が使えるメモリーの上限を MiB の整数で変える（#132）。既定は 1024（1GiB）。`0` で上限なしにする。
 
 ```sh
-kagegami -m 2048 examples/geometry.lua   # 2GiB まで
-kagegami -m 0 examples/geometry.lua      # 上限なし
+moonshade -m 2048 examples/geometry.lua   # 2GiB まで
+moonshade -m 0 examples/geometry.lua      # 上限なし
 ```
 
 - Lua のヒープと、デコードした画像の画素（横 × 縦 × 4 バイト）を、それぞれこの値まで使える。数えるのは別々なので、合わせると値の 2 倍まで使える
@@ -70,7 +70,7 @@ kagegami -m 0 examples/geometry.lua      # 上限なし
 `-p`（`--perf`）を付けると、壁紙の負荷を 1 秒ごとに標準エラー出力へ出す。壁紙を作りながら、どこまで重くすると止められるか（Lua の壁紙の[「エラーと無限ループ」](lua.md#エラーと無限ループ)、GLSL の壁紙の[「エラーと重すぎるシェーダー」](shader.md#エラーと重すぎるシェーダー)の制限）を確かめるためのもの。
 
 ```sh
-kagegami -p examples/geometry.lua
+moonshade -p examples/geometry.lua
 ```
 
 標準エラー出力が端末なら、出力ごとに 1 行と、プロセス全体の 1 行を、一番下で書き換え続ける。エラーや `print` のメッセージは、その上に流れる。
@@ -87,7 +87,7 @@ cpu  12%  gpu gfx   8%  rss   48.2 MiB  lua    2.1 MiB
 - `quads`: 直前の 1 秒で最も多かった、1 フレームの図形の数。% は上限（100 万）で割ったもの
 - `stopped (error)`: 壁紙がエラーで止まっている
 - 最後の行: プロセス全体の CPU 使用率（1 コアを 100%）、GPU 使用率、RSS、Lua の壁紙が使っているメモリ（全出力の合計）
-- `gpu gfx 8%` のような最後の行の GPU 使用率: 直前の 1 秒に、kagegami が GPU のエンジンを使っていた時間の割合。エンジンごとに名前を付けて出し、使っていないエンジンは出さない。エンジンの名前はドライバーによって違う（amdgpu は `gfx` など）
+- `gpu gfx 8%` のような最後の行の GPU 使用率: 直前の 1 秒に、moonshade が GPU のエンジンを使っていた時間の割合。エンジンごとに名前を付けて出し、使っていないエンジンは出さない。エンジンの名前はドライバーによって違う（amdgpu は `gfx` など）
   - カーネルの DRM の fdinfo（`/proc/self/fdinfo`）から読む。使用時間を ns で出すドライバーでしか出ない。動くことを確かめたのは amdgpu だけ。NVIDIA のプロプライエタリドライバーや、サイクル数で出すドライバー（xe など）では出さない
   - 出力ごとの `gpu`（1 フレームの描画を timer query で測った時間）とは別に、カーネルが数えたプロセス全体の値。起動して最初の 1 回は、比べる前の値がないので出さない
 - 壁紙のファイルを保存して読み直すと、最大値も消して測り直す
@@ -102,14 +102,14 @@ out=DP-1 fps=59.9/60 lua_avg=3.20ms lua_max=8.10ms lua_limit=3% gpu_avg=1.40ms g
 
 ## 自動起動
 
-スクリプトが戻ってこなくなった場合（Lua の壁紙の[「エラーと無限ループ」](lua.md#エラーと無限ループ)を参照）、kagegami は終了コード 3 で終了する。
+スクリプトが戻ってこなくなった場合（Lua の壁紙の[「エラーと無限ループ」](lua.md#エラーと無限ループ)を参照）、moonshade は終了コード 3 で終了する。
 niri の `spawn-at-startup` は終了したプロセスを再起動しないので、終了コードが 3 のときだけ起動し直すループで包むとよい。
 ほかの理由（Wayland への接続失敗など）で終了したときは、ループを抜ける。
 
 `~/.config/niri/config.kdl`:
 
 ```kdl
-spawn-at-startup "sh" "-c" "while :; do kagegami ~/.config/kagegami/geometry.lua; [ $? -eq 3 ] || break; sleep 2; done"
+spawn-at-startup "sh" "-c" "while :; do moonshade ~/.config/moonshade/geometry.lua; [ $? -eq 3 ] || break; sleep 2; done"
 ```
 
 systemd を使っている環境なら、ユーザーユニットに `Restart=on-failure` を付けて動かしてもよい。

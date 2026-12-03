@@ -1,5 +1,5 @@
 -- 点が漂い、近い点同士とマウスカーソルを線で結ぶ壁紙。
--- shaderbg 用の geometry.glsl を kagegami に移植したもの。
+-- shaderbg 用の geometry.glsl を moonshade に移植したもの。
 
 local N = 25
 local BACKGROUND = { 0.039, 0.039, 0.039 }

@@ -193,11 +193,11 @@ impl Input {
         });
         let s = shared.clone();
         let spawned = std::thread::Builder::new()
-            .name("kagegami-audio".into())
+            .name("moonshade-audio".into())
             .spawn(move || capture(&s, library));
         if let Err(e) = spawned {
             elog!(
-                "kagegami: warning: audio: cannot start the capture thread: {e}; audio is silent"
+                "moonshade: warning: audio: cannot start the capture thread: {e}; audio is silent"
             );
         }
         Self {
@@ -229,11 +229,11 @@ fn capture(shared: &Shared, library: &str) {
     let lib = match pulse::Library::open(library) {
         Ok(lib) => lib,
         Err(e) => {
-            elog!("kagegami: warning: audio: {e}; audio is silent");
+            elog!("moonshade: warning: audio: {e}; audio is silent");
             return;
         }
     };
-    let app: &CStr = c"kagegami";
+    let app: &CStr = c"moonshade";
     let device: &CStr = c"@DEFAULT_MONITOR@";
     let stream_name: &CStr = c"wallpaper audio input";
     let mut buf = vec![0.0f32; READ_FRAMES * 2];
@@ -244,7 +244,7 @@ fn capture(shared: &Shared, library: &str) {
             Ok(mut stream) => {
                 if failing {
                     failing = false;
-                    elog!("kagegami: audio: connected again");
+                    elog!("moonshade: audio: connected again");
                 }
                 loop {
                     if shared.stop.load(Ordering::Relaxed) {
@@ -265,7 +265,7 @@ fn capture(shared: &Shared, library: &str) {
         if !failing {
             failing = true;
             elog!(
-                "kagegami: warning: audio: {error}; audio is silent, retrying every {} s",
+                "moonshade: warning: audio: {error}; audio is silent, retrying every {} s",
                 RETRY_INTERVAL.as_secs()
             );
         }
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn missing_library_gives_silence() {
-        let mut input = Input::start_with("libkagegami-missing.so.0");
+        let mut input = Input::start_with("libmoonshade-missing.so.0");
         let now = Instant::now();
         assert_eq!(input.frame(now), &SILENT);
         // 同じ時刻なら計算し直さない。

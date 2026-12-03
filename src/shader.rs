@@ -49,7 +49,7 @@ uniform vec4 iDate;
 ";
 
 const PREFIX_TAIL: &str = "uniform vec3 iChannelResolution[4];
-out vec4 kagegami_FragColor;
+out vec4 moonshade_FragColor;
 ";
 
 /// チャンネルの sampler の型。
@@ -92,36 +92,36 @@ fn prefix(dims: [Dim; 4]) -> String {
 /// アルファが 1 未満だとコンポジターが半透明として扱い、背面が透けるため）。
 const IMAGE_SUFFIX: &str = "
 void main() {
-    vec4 kagegami_c = vec4(0.0, 0.0, 0.0, 1.0);
-    mainImage(kagegami_c, gl_FragCoord.xy);
-    kagegami_FragColor = vec4(kagegami_c.rgb, 1.0);
+    vec4 moonshade_c = vec4(0.0, 0.0, 0.0, 1.0);
+    mainImage(moonshade_c, gl_FragCoord.xy);
+    moonshade_FragColor = vec4(moonshade_c.rgb, 1.0);
 }
 ";
 
 /// バッファーのシェーダーの後に付けるもの。アルファも含めて、書いた値をそのまま残す。
 const BUFFER_SUFFIX: &str = "
 void main() {
-    vec4 kagegami_c = vec4(0.0, 0.0, 0.0, 1.0);
-    mainImage(kagegami_c, gl_FragCoord.xy);
-    kagegami_FragColor = kagegami_c;
+    vec4 moonshade_c = vec4(0.0, 0.0, 0.0, 1.0);
+    mainImage(moonshade_c, gl_FragCoord.xy);
+    moonshade_FragColor = moonshade_c;
 }
 ";
 
-/// Cubemap A のシェーダーの後に付けるもの（#72）。面ごとに `kagegami_face` を変えて描く。
+/// Cubemap A のシェーダーの後に付けるもの（#72）。面ごとに `moonshade_face` を変えて描く。
 /// `fragCoord` は面の画素、`rayOri` は原点（Shadertoy で確かめた値）、`rayDir` は、その画素を
 /// `texture(samplerCube, rayDir)` で読む向きの単位ベクトル。アルファも含めて、書いた値をそのまま残す。
 const CUBEMAP_SUFFIX: &str = concat!(
     "
-uniform int kagegami_face;
-uniform float kagegami_size;
+uniform int moonshade_face;
+uniform float moonshade_size;
 ",
     crate::texture::cube_face_dir!(),
     "void main() {
-    vec4 kagegami_c = vec4(0.0, 0.0, 0.0, 1.0);
-    vec2 kagegami_st = gl_FragCoord.xy / kagegami_size * 2.0 - 1.0;
-    vec3 kagegami_dir = normalize(kagegami_face_dir(kagegami_face, kagegami_st));
-    mainCubemap(kagegami_c, gl_FragCoord.xy, vec3(0.0), kagegami_dir);
-    kagegami_FragColor = kagegami_c;
+    vec4 moonshade_c = vec4(0.0, 0.0, 0.0, 1.0);
+    vec2 moonshade_st = gl_FragCoord.xy / moonshade_size * 2.0 - 1.0;
+    vec3 moonshade_dir = normalize(moonshade_face_dir(moonshade_face, moonshade_st));
+    mainCubemap(moonshade_c, gl_FragCoord.xy, vec3(0.0), moonshade_dir);
+    moonshade_FragColor = moonshade_c;
 }
 "
 );
@@ -443,7 +443,7 @@ pub struct ShaderProgram {
     program: glow::Program,
     vao: glow::VertexArray,
     loc: [Option<glow::UniformLocation>; 8],
-    /// Cubemap A のパスの `kagegami_face`・`kagegami_size`。ほかのパスでは None。
+    /// Cubemap A のパスの `moonshade_face`・`moonshade_size`。ほかのパスでは None。
     face_loc: [Option<glow::UniformLocation>; 2],
 }
 
@@ -491,7 +491,7 @@ impl ShaderProgram {
             ]
             .map(|n| gl.get_uniform_location(program, n));
             let face_loc =
-                ["kagegami_face", "kagegami_size"].map(|n| gl.get_uniform_location(program, n));
+                ["moonshade_face", "moonshade_size"].map(|n| gl.get_uniform_location(program, n));
             // sampler の uniform は既定ですべてユニット 0 を指すので、チャンネルの番号のユニットにする。
             gl.use_program(Some(program));
             for i in 0..4 {
@@ -760,7 +760,7 @@ mod tests {
         assert!(s.contains("uniform sampler2D iChannel3;"));
         assert!(s.contains("uniform vec3 iChannelResolution[4];"));
         assert!(s.contains("#line 1\nvoid mainImage"));
-        assert!(s.contains("vec4(kagegami_c.rgb, 1.0)"));
+        assert!(s.contains("vec4(moonshade_c.rgb, 1.0)"));
     }
 
     #[test]
@@ -783,7 +783,7 @@ uniform sampler2D iChannel1;
 uniform sampler2D iChannel2;
 uniform sampler2D iChannel3;
 uniform vec3 iChannelResolution[4];
-out vec4 kagegami_FragColor;
+out vec4 moonshade_FragColor;
 ";
         assert_eq!(prefix([Dim::D2; 4]), BEFORE);
     }
@@ -819,9 +819,9 @@ out vec4 kagegami_FragColor;
         let s = wrap(None, src, PassKind::Cubemap, dims);
         // 前置きはほかのパスと同じで、面ごとの uniform はパスのソースの後ろに置く。
         assert!(s.starts_with(&format!("{}#line 1\n{src}", prefix(dims))));
-        assert!(s.contains("mainCubemap(kagegami_c, gl_FragCoord.xy, vec3(0.0), kagegami_dir);"));
-        assert!(s.contains("kagegami_FragColor = kagegami_c;"));
-        assert!(!wrap(None, src, PassKind::Buffer, dims).contains("kagegami_face"));
+        assert!(s.contains("mainCubemap(moonshade_c, gl_FragCoord.xy, vec3(0.0), moonshade_dir);"));
+        assert!(s.contains("moonshade_FragColor = moonshade_c;"));
+        assert!(!wrap(None, src, PassKind::Buffer, dims).contains("moonshade_face"));
     }
 
     #[test]
@@ -837,8 +837,8 @@ out vec4 kagegami_FragColor;
         let pass = s.find("#line 1 0\nvoid mainImage").unwrap();
         assert!(uniforms < common && common < pass);
         // バッファーはアルファも含めて書いた値を残す。
-        assert!(s.contains("kagegami_FragColor = kagegami_c;"));
-        assert!(!s.contains("kagegami_c.rgb, 1.0"));
+        assert!(s.contains("moonshade_FragColor = moonshade_c;"));
+        assert!(!s.contains("moonshade_c.rgb, 1.0"));
     }
 
     #[test]
@@ -873,7 +873,7 @@ out vec4 kagegami_FragColor;
             eprintln!("skipped: no surfaceless EGL display");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("kagegami-cubemap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonshade-cubemap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let png = |name: &str, w: u32, h: u32, rgba: &[u8]| {
@@ -1059,7 +1059,7 @@ void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel1, vec3(p, 1.0)); }
             eprintln!("skipped: no surfaceless EGL display");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("kagegami-framerate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonshade-framerate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

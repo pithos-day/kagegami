@@ -51,14 +51,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("kagegami: {e}\n{}", cli::USAGE);
+            eprintln!("moonshade: {e}\n{}", cli::USAGE);
             return ExitCode::from(2);
         }
     };
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            stderr::elog!("kagegami: {e}");
+            stderr::elog!("moonshade: {e}");
             ExitCode::FAILURE
         }
     }

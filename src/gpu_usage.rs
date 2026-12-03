@@ -1,4 +1,4 @@
-//! `--perf`: kagegami プロセスの GPU 使用率を、DRM の fdinfo から測る（#45）。
+//! `--perf`: moonshade プロセスの GPU 使用率を、DRM の fdinfo から測る（#45）。
 //!
 //! DRM のドライバーは、開いている fd ごとに `/proc/<pid>/fdinfo/<fd>` へ
 //! エンジンごとの使用時間（`drm-engine-<名前>: <値> ns`）を出す（カーネルの DRM usage stats）。
@@ -100,7 +100,7 @@ fn read_clients() -> Vec<Client> {
         .collect()
 }
 
-/// kagegami プロセスの GPU 使用率を測る。
+/// moonshade プロセスの GPU 使用率を測る。
 pub struct GpuUsageMeter {
     last: Option<(Totals, Instant)>,
 }
@@ -132,7 +132,7 @@ impl GpuUsageMeter {
 mod tests {
     use super::*;
 
-    /// 手元の amdgpu で読めた fdinfo（9b6f742 の kagegami）と同じ形。
+    /// 手元の amdgpu で読めた fdinfo（9b6f742 の moonshade）と同じ形。
     const AMDGPU: &str = "pos:\t0\nflags:\t02100002\nmnt_id:\t26\nino:\t1047\n\
         drm-driver:\tamdgpu\ndrm-client-id:\t361\ndrm-pdev:\t0000:03:00.0\n\
         drm-total-gtt:\t2048 KiB\ndrm-engine-gfx:\t536152 ns\n";

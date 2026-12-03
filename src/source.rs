@@ -1,4 +1,4 @@
-//! 壁紙のファイルの在りか（#60）。kagegami に渡したパスが、ファイル・ディレクトリ・zip ファイルの
+//! 壁紙のファイルの在りか（#60）。moonshade に渡したパスが、ファイル・ディレクトリ・zip ファイルの
 //! どれでも、壁紙のファイルと、そこから指定されたファイル（バッファー・Common・画像）を同じ形で読む。
 //!
 //! - ファイル: そのファイルが入口。指定されたファイルはディスクから読む。読むのは普通のファイルだけで、
@@ -30,7 +30,7 @@ pub const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
 pub struct Source {
-    /// kagegami に渡したパス。
+    /// moonshade に渡したパス。
     arg: PathBuf,
     /// 入口のファイル。zip の中なら `<zip のパス>/<zip の中のパス>`。
     entry: PathBuf,
@@ -118,7 +118,7 @@ fn find_zip_entry(archive: &Archive, zip: &Path) -> Result<String, String> {
 }
 
 impl Source {
-    /// kagegami に渡したパスから入口を決める。起動時に呼び、エラーなら終了する（#37）。
+    /// moonshade に渡したパスから入口を決める。起動時に呼び、エラーなら終了する（#37）。
     pub fn open(arg: &Path) -> Result<Self, String> {
         let fail = |e: std::io::Error| format!("{}: {e}", arg.display());
         if arg.is_dir() {
@@ -380,8 +380,8 @@ pub mod tests {
 
     impl Dir {
         pub fn new(name: &str) -> Self {
-            let d =
-                std::env::temp_dir().join(format!("kagegami-source-{name}-{}", std::process::id()));
+            let d = std::env::temp_dir()
+                .join(format!("moonshade-source-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             Self(d)
