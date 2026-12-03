@@ -3,6 +3,8 @@
 //! 出力ごとに独立した Lua state を 1 つ持つ。スクリプトに渡すのは画面・マウス・キーボードの情報とローカル時刻だけで、
 //! ファイルや OS には触れられないようにしている。
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -418,6 +420,9 @@ pub struct Script {
     /// prelude が図形の頂点を書く場所と数。確保した後は動かさない。
     shapes: Box<UnsafeCell<ShapeCursor>>,
     images: Rc<Images>,
+    /// テスト用（#160）: 1 フレームの呼び出しに許す時間。普段は `FRAME_BUDGET`。
+    #[cfg(test)]
+    frame_budget: Cell<Duration>,
 }
 
 /// 壁紙スクリプトに見せないグローバル。ファイル読み込みや別環境への抜け道になるもの。
@@ -897,6 +902,8 @@ impl Script {
             _image_buf: image_buf,
             shapes,
             images,
+            #[cfg(test)]
+            frame_budget: Cell::new(FRAME_BUDGET),
         };
         s.set_mouse(&MouseState::default())
             .map_err(mlua::Error::runtime)?;
@@ -959,12 +966,27 @@ impl Script {
     pub fn mouse_event(&self, ev: MouseEvent) -> Result<(), String> {
         let _busy = BusyGuard::new();
         self.lua
-            .set_app_data(Deadline(Instant::now() + FRAME_BUDGET));
+            .set_app_data(Deadline(Instant::now() + self.frame_budget()));
         match ev {
             MouseEvent::Pressed(x, y, b) => self.call("mousepressed", (x, y, b.name())),
             MouseEvent::Released(x, y, b) => self.call("mousereleased", (x, y, b.name())),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// 1 フレームの呼び出し（`frame`・`mouse_event`）に許す時間。
+    fn frame_budget(&self) -> Duration {
+        #[cfg(test)]
+        return self.frame_budget.get();
+        #[cfg(not(test))]
+        FRAME_BUDGET
+    }
+
+    /// テスト用（#160）: 1 フレームの呼び出しに許す時間を延ばす。図形を大量に描くテストが、遅い環境
+    /// （CI の debug ビルド）で時間制限に当たらないようにする。時間制限を確かめるテストでは使わない。
+    #[cfg(test)]
+    pub(crate) fn relax_frame_budget(&self) {
+        self.frame_budget.set(Duration::from_secs(60));
     }
 
     /// `-- @image` で指定した画像。
@@ -987,7 +1009,7 @@ impl Script {
     pub fn frame(&self, dt: f64) -> Result<mlua::AppDataRef<'_, DrawList>, String> {
         let _busy = BusyGuard::new();
         self.lua
-            .set_app_data(Deadline(Instant::now() + FRAME_BUDGET));
+            .set_app_data(Deadline(Instant::now() + self.frame_budget()));
         {
             let mut dl = self.lua.app_data_mut::<DrawList>().unwrap();
             dl.reset(Instant::now());
@@ -1273,6 +1295,7 @@ mod tests {
              end",
         )
         .unwrap();
+        s.relax_frame_budget();
         s.lua().app_data_mut::<DrawList>().unwrap().shrink = ShrinkPolicy {
             min_capacity: 1000,
             ratio: 4,
@@ -2507,6 +2530,7 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
             "function draw() for i = 1, {half} do circle(0, 0, 1) end for i = 1, {half} do image('a', 0, 0) end end"
         ))
         .unwrap();
+        s.relax_frame_budget();
         let err = s.frame(0.0).err().unwrap();
         assert!(err.contains("too many shapes"), "{err}");
     }
@@ -2518,6 +2542,7 @@ function update() t[#t + 1] = string.rep(string.format("%08d", #t), 8 * 1024 * 1
             MAX_FRAME_QUADS + 10
         ))
         .unwrap();
+        s.relax_frame_budget();
         assert!(s.frame(0.0).err().unwrap().contains("too many shapes"));
     }
 
